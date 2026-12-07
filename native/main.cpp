@@ -653,6 +653,8 @@ static void showSettings(QWidget *parent, QSettings &settings, QAction *updates,
 #ifndef SUPERSHEETS_TEST
 int main(int argc, char **argv) {
     QApplication app(argc,argv); app.setApplicationName("SuperSheetsNative");
+    QFont interfaceFont=app.font();
+    if (interfaceFont.pointSizeF()>0 && interfaceFont.pointSizeF()<11.0) { interfaceFont.setPointSizeF(11.0); app.setFont(interfaceFont); }
     app.setWindowIcon(QIcon(":/icons/android-chrome-512x512.png"));
     MainWindow window; window.setWindowTitle("SuperSheets Music Native");
     auto *view=new ScoreView; window.view=view;
