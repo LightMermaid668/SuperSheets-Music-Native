@@ -15,8 +15,68 @@ private slots:
     void importAndTools();
     void touchNavigation();
     void shortcutSettings();
+    void exportPdf();
+    void autoScroll();
+    void setlists();
     void versions();
 };
+
+void NativeTests::setlists() {
+    QTemporaryDir dir; QVERIFY(dir.isValid()); const QString path=dir.filePath("setlists.json");
+    const QString first=QString(64,'a')+"-first.pdf", second=QString(64,'b')+"-second.pdf";
+    QString error; Setlists lists(path); QVERIFY(lists.load(&error)); QVERIFY(lists.create("演奏会",&error));
+    QVERIFY(!lists.create("演奏会",&error)); QVERIFY(!lists.add("演奏会","../escape.pdf",&error));
+    QVERIFY(lists.add("演奏会",first,&error)); QVERIFY(lists.add("演奏会",second,&error)); QVERIFY(lists.add("演奏会",first,&error));
+    QVERIFY(lists.move("演奏会",2,0,&error)); QCOMPARE(lists.entries("演奏会"),QStringList({first,first,second}));
+    QVERIFY(lists.remove("演奏会",1,&error)); QCOMPARE(lists.entries("演奏会"),QStringList({first,second}));
+    Setlists reloaded(path); QVERIFY(reloaded.load(&error)); QCOMPARE(reloaded.entries("演奏会"),QStringList({first,second}));
+    QVERIFY(reloaded.rename("演奏会","練習",&error)); QCOMPARE(reloaded.entries("練習"),QStringList({first,second}));
+    QVERIFY(reloaded.removeList("練習",&error)); QVERIFY(reloaded.names().isEmpty());
+    QFile corrupt(path); QVERIFY(corrupt.open(QIODevice::WriteOnly|QIODevice::Truncate)); QCOMPARE(corrupt.write("{invalid"),qint64(8)); corrupt.close();
+    Setlists broken(path); QVERIFY(!broken.load(&error)); QVERIFY(!broken.create("new",&error));
+    QVERIFY(corrupt.open(QIODevice::ReadOnly)); QCOMPARE(corrupt.readAll(),QByteArray("{invalid"));
+}
+
+void NativeTests::autoScroll() {
+    QTemporaryDir dir; QVERIFY(dir.isValid()); const QString source=dir.filePath("tall.png");
+    QImage image(100,400,QImage::Format_RGB32); image.fill(Qt::white); QVERIFY(image.save(source));
+    ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(source));
+    AutoScrollController scroll(&view); bool stopped=false; scroll.onStopped=[&] { stopped=true; };
+    scroll.start(); QVERIFY(!scroll.isActive()); QVERIFY(stopped);
+    stopped=false; view.setDisplayMode(ScoreView::DisplayMode::Continuous); QVERIFY(view.verticalScrollBar()->maximum()>50);
+    const int start=view.verticalScrollBar()->value(); scroll.start(); QVERIFY(scroll.isActive());
+    scroll.advance(500); scroll.advance(500); QCOMPARE(view.verticalScrollBar()->value(),start+40);
+    scroll.setSpeed(100); scroll.advance(500); QCOMPARE(view.verticalScrollBar()->value(),start+90);
+    view.verticalScrollBar()->setValue(view.verticalScrollBar()->maximum()-1); scroll.advance(100);
+    QVERIFY(!scroll.isActive()); QVERIFY(stopped);
+}
+
+void NativeTests::exportPdf() {
+    QTemporaryDir dir; QVERIFY(dir.isValid()); const QString source=dir.filePath("source.pdf");
+    { QPdfWriter writer(source); QPainter painter(&writer); painter.drawText(100,100,"first page"); QVERIFY(writer.setPageSize(QPageSize(QPageSize::A5))); QVERIFY(writer.newPage()); painter.drawText(100,100,"second page"); }
+    QFile before(source); QVERIFY(before.open(QIODevice::ReadOnly)); const QByteArray original=before.readAll(); before.close();
+    ScoreView view(nullptr,dir.path()); view.resize(500,500); view.show(); QVERIFY(view.open(source)); view.setPen(true); view.setPenWidth(0.02);
+    const QPoint center=view.pageViewportRect(0).center().toPoint();
+    QTest::mousePress(view.viewport(),Qt::LeftButton,Qt::NoModifier,center-QPoint(25,0));
+    QTest::mouseRelease(view.viewport(),Qt::LeftButton,Qt::NoModifier,center+QPoint(25,0));
+    QString error; QVERIFY(!view.exportPdf(source,&error)); QVERIFY(!error.isEmpty());
+    const QString destination=dir.filePath("annotated.pdf"); error.clear(); QVERIFY2(view.exportPdf(destination,&error),qPrintable(error));
+    QVERIFY(before.open(QIODevice::ReadOnly)); QCOMPARE(before.readAll(),original); before.close();
+    QPdfDocument output; QCOMPARE(output.load(destination),QPdfDocument::Error::None); QCOMPARE(output.pageCount(),2);
+    QPdfDocument originalPdf; QCOMPARE(originalPdf.load(source),QPdfDocument::Error::None);
+    for (int i=0;i<2;++i) {
+        const QSizeF actual=output.pagePointSize(i), expected=originalPdf.pagePointSize(i);
+        QVERIFY(qAbs(actual.width()-expected.width())<1.0); QVERIFY(qAbs(actual.height()-expected.height())<1.0);
+    }
+    const QImage first=output.render(0,QSize(400,400)); const QImage second=output.render(1,QSize(400,400));
+    QVERIFY(!first.isNull()); QVERIFY(!second.isNull());
+    bool foundRed=false;
+    for (int y=190;y<=210;++y) for (int x=170;x<=230;++x) { const QColor c=first.pixelColor(x,y); if (c.red()>180 && c.green()<100 && c.blue()<100) foundRed=true; }
+    QVERIFY(foundRed); const QColor blank=second.pixelColor(200,200); QVERIFY(blank.red()>200 && blank.green()>200 && blank.blue()>200);
+    const QString imagePath=dir.filePath("source.png"); QImage image(100,200,QImage::Format_RGB32); image.fill(Qt::white); QVERIFY(image.save(imagePath));
+    QVERIFY(view.open(imagePath)); const QString imagePdf=dir.filePath("image.pdf"); error.clear(); QVERIFY2(view.exportPdf(imagePdf,&error),qPrintable(error));
+    QPdfDocument converted; QCOMPARE(converted.load(imagePdf),QPdfDocument::Error::None); QCOMPARE(converted.pageCount(),1);
+}
 
 void NativeTests::shortcutSettings() {
     QTemporaryDir dir; QVERIFY(dir.isValid());

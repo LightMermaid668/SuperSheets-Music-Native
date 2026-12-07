@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.5"
+#define MyAppVersion "0.1.6"
 #endif
 #ifndef SourceDir
 #error SourceDir must point to the deployed Windows application directory
