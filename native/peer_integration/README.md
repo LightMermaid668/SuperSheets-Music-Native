@@ -3,7 +3,8 @@
 This directory tests an experimental C++ peer against the actual Web version's
 `WebRTCManager`, PeerJS 1.5.2, and a loopback-only PeerServer. The test sends a
 page change and a 64 KiB file in both directions, including PeerJS BinaryPack
-fragmentation. It does not add a connection feature to the desktop application.
+fragmentation. The test exercises `PeerSync`, which is not yet enabled in the
+desktop application or included in its installers.
 
 The GitHub Actions workflow builds libdatachannel at the pinned commit in the
 workflow, builds `peer_trial`, installs the locked npm test dependencies, and
