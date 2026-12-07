@@ -1,0 +1,52 @@
+name: PeerJS interoperability
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: linux_gcc_64
+          cache: true
+      - name: Build pinned WebRTC test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/paullouisageneau/libdatachannel.git "$RUNNER_TEMP/libdatachannel"
+          git -C "$RUNNER_TEMP/libdatachannel" checkout --detach af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+          git -C "$RUNNER_TEMP/libdatachannel" submodule update --init --recursive --depth 1
+          cmake -S "$RUNNER_TEMP/libdatachannel" -B "$RUNNER_TEMP/rtc-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DNO_MEDIA=ON -DNO_EXAMPLES=ON -DNO_TESTS=ON
+          cmake --build "$RUNNER_TEMP/rtc-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/rtc-build" --prefix "$RUNNER_TEMP/rtc-install"
+      - name: Build native test peer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native/peer_integration -B "$RUNNER_TEMP/peer-test" -DCMAKE_BUILD_TYPE=Release -DLibDataChannel_DIR="$RUNNER_TEMP/rtc-install/lib/cmake/LibDataChannel"
+          cmake --build "$RUNNER_TEMP/peer-test" --parallel 2
+      - name: Install locked test dependencies
+        working-directory: native/peer_integration
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test actual browser and native peer
+        working-directory: native/peer_integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          node server.js > "$RUNNER_TEMP/peer-server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:3968/ -o /dev/null && break; sleep 1; done
+          curl -fsS http://127.0.0.1:3968/ -o /dev/null
+          chrome_path=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+          CHROME_PATH="$chrome_path" PEER_TRIAL="$RUNNER_TEMP/peer-test/peer_trial" node browser_test.js

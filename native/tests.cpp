@@ -1,9 +1,11 @@
 #define SUPERSHEETS_TEST
 #include "main.cpp"
+#include "peer_binarypack.h"
 #include <QPdfWriter>
 #include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <limits>
 
 class NativeTests : public QObject {
     Q_OBJECT
@@ -18,8 +20,51 @@ private slots:
     void exportPdf();
     void autoScroll();
     void setlists();
+    void peerBinaryPack();
     void versions();
 };
+
+void NativeTests::peerBinaryPack() {
+    using namespace PeerBinaryPack;
+    const QList<QPair<QByteArray,QVariantMap>> examples{
+        {"83b474797065bb706167652d6368616e6765b970616765496e64657802ba746f74616c50616765730c",{{"type","page-change"},{"pageIndex",qint64(2)},{"totalPages",qint64(12)}}},
+        {"82b474797065ba66696c652d6368756e6bb56368756e6ba500017f80ff",{{"type","file-chunk"},{"chunk",QByteArray::fromHex("00017f80ff")}}},
+        {"84b474797065ba66696c652d7374617274b866696c654e616d65bae6a5bde8ad9c2e706466b866696c6554797065bf6170706c69636174696f6e2f706466b9746f74616c53697a65ce00010000",{{"type","file-start"},{"fileName",QString::fromUtf8("楽譜.pdf")},{"fileType","application/pdf"},{"totalSize",qint64(65536)}}},
+        {"84b474797065b9766965772d73796e63b970616765496e64657800b77363726f6c6c59cb405f600000000000bf69734c616e6473636170654d6f6465c3",{{"type","view-sync"},{"pageIndex",qint64(0)},{"scrollY",125.5},{"isLandscapeMode",true}}}
+    };
+    const QList<QByteArray> jsEncoded{
+        "83b970616765496e64657802ba746f74616c50616765730cb474797065bb706167652d6368616e6765",
+        "82b56368756e6ba500017f80ffb474797065ba66696c652d6368756e6b",
+        "84b866696c654e616d65bae6a5bde8ad9c2e706466b866696c6554797065bf6170706c69636174696f6e2f706466b9746f74616c53697a65ce00010000b474797065ba66696c652d7374617274",
+        "84bf69734c616e6473636170654d6f6465c3b970616765496e64657800b77363726f6c6c59cb405f600000000000b474797065b9766965772d73796e63"
+    };
+    Encoder encoder; Decoder decoder; QString error;
+    for (int i=0;i<examples.size();++i) {
+        const auto &entry=examples[i];
+        QVariant decoded; QVERIFY2(decoder.unpack(QByteArray::fromHex(entry.first),&decoded,&error),qPrintable(error)); QCOMPARE(decoded.toMap(),entry.second);
+        QByteArray encoded; QVERIFY2(encoder.pack(entry.second,&encoded,&error),qPrintable(error));
+        QCOMPARE(encoded.toHex(),jsEncoded[i]);
+        QVariant again; QVERIFY2(decoder.unpack(encoded,&again,&error),qPrintable(error)); QCOMPARE(again.toMap(),entry.second);
+    }
+    QVariant decoded;
+    for (const QByteArray invalid : {QByteArray::fromHex("d9ffffffff"),QByteArray::fromHex("81b3616263"),QByteArray::fromHex("b2c0af"),QByteArray::fromHex("0102"),QByteArray::fromHex("caff800000")}) QVERIFY(!decoder.unpack(invalid,&decoded,&error));
+    QByteArray encoded; QVERIFY(!encoder.pack(QVariant::fromValue(std::numeric_limits<double>::infinity()),&encoded,&error));
+    Reassembler assembler; QVariantMap received;
+    const auto frame0=QByteArray::fromHex("84ba5f5f706565724461746107b16e00b5746f74616c02b464617461da001483b474797065bb706167652d6368616e6765b970");
+    const auto frame1=QByteArray::fromHex("84ba5f5f706565724461746107b16e01b5746f74616c02b464617461da0015616765496e64657802ba746f74616c50616765730c");
+    QCOMPARE(assembler.receive(frame1,&received,&error),Reassembler::Result::Pending);
+    QCOMPARE(assembler.receive(frame0,&received,&error),Reassembler::Result::Ready);
+    QCOMPARE(received,examples.first().second);
+    QCOMPARE(assembler.receive(frame0,&received,&error),Reassembler::Result::Pending);
+    QCOMPARE(assembler.receive(frame0,&received,&error),Reassembler::Result::Error);
+    QVariantMap big{{"type","file-chunk"},{"chunk",QByteArray(65536,'z')}}; QList<QByteArray> packets;
+    QVERIFY2(frames(big,9,&packets,&error),qPrintable(error)); QVERIFY(packets.size()>1);
+    for (int i=0;i<packets.size();++i)
+        QCOMPARE(assembler.receive(packets[i],&received,&error),i+1==packets.size()?Reassembler::Result::Ready:Reassembler::Result::Pending);
+    QCOMPARE(received,big);
+    QVariantMap invalidChunk{{"__peerData",1},{"n",0},{"total",100000},{"data",QByteArray("x")}};
+    QVERIFY(encoder.pack(invalidChunk,&encoded,&error)); QCOMPARE(assembler.receive(encoded,&received,&error),Reassembler::Result::Error);
+}
 
 void NativeTests::setlists() {
     QTemporaryDir dir; QVERIFY(dir.isValid()); const QString path=dir.filePath("setlists.json");

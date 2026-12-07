@@ -1480,7 +1480,8 @@ class SuperSheetsApp {
                     (order) => {
                         console.log('📊 [Guest] Connection order callback triggered:', order);
                         this.setGuestConnectionOrder(order);
-                    }
+                    },
+                    (progress) => this.handleFileProgress(progress)
                 );
             }
 
@@ -1790,6 +1791,11 @@ class SuperSheetsApp {
      * ファイル転送進捗の処理
      */
     handleFileProgress(progress) {
+        if (progress.error) {
+            this.hideProgress();
+            alert(progress.error);
+            return;
+        }
         console.log('📊 [App] File progress:', progress.fileName, `${progress.received}/${progress.total} bytes`);
         const percentage = (progress.received / progress.total) * 100;
         this.showProgress();

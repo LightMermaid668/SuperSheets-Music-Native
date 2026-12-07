@@ -20,6 +20,8 @@ jobs:
       - name: Check web manifests
         run: |
           node -e "for (const f of ['supersheetsmusic/manifest.json','supersheetsmusic/icons/site.webmanifest']) JSON.parse(require('fs').readFileSync(f, 'utf8'))"
+      - name: Test PeerJS file receiving
+        run: node --test supersheetsmusic/tests/webrtc-manager.test.cjs
   build:
     strategy:
       fail-fast: false

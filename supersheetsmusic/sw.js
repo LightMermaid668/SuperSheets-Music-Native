@@ -4,7 +4,7 @@
  */
 
 // キャッシュバージョン（ファイル更新時にバージョンを上げる）
-const CACHE_VERSION = '2.0';
+const CACHE_VERSION = '2.1';
 const CACHE_NAME = `supersheets-v${CACHE_VERSION}`;
 
 // アプリのベースパス（サーバー上のディレクトリパス）

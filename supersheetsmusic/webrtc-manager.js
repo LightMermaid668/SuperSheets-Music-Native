@@ -185,11 +185,28 @@ class WebRTCManager {
             fileName: '',
             fileType: ''
         };
+        const maxFileBytes = 128 * 1024 * 1024;
+        const bytesOf = (value) => {
+            if (value instanceof ArrayBuffer) return new Uint8Array(value);
+            if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            return null;
+        };
+        const abortTransfer = () => {
+            fileReceiveState.isReceiving = false;
+            fileReceiveState.chunks = [];
+            console.warn('Invalid or incomplete file transfer');
+            if (this.onFileProgress) this.onFileProgress({ error: '楽譜を正しく受信できませんでした。もう一度接続して送信してください。' });
+        };
         
         conn.on('data', (data) => {
+            if (!data || typeof data !== 'object') return;
             console.log('📥 [WebRTC] Received data from', conn.peer, '- Type:', data.type);
             
             if (data.type === 'file-start') {
+                if (!Number.isSafeInteger(data.totalSize) || data.totalSize <= 0 || data.totalSize > maxFileBytes || typeof data.fileName !== 'string' || typeof data.fileType !== 'string') {
+                    abortTransfer();
+                    return;
+                }
                 console.log('📥 [WebRTC] File transfer start:', data.fileName, 'Total size:', data.totalSize);
                 fileReceiveState = {
                     isReceiving: true,
@@ -205,8 +222,13 @@ class WebRTCManager {
                 }
             } else if (data.type === 'file-chunk') {
                 if (fileReceiveState.isReceiving) {
-                    fileReceiveState.chunks.push(data.chunk);
-                    fileReceiveState.receivedSize += data.chunk.length;
+                    const chunk = bytesOf(data.chunk);
+                    if (!chunk || chunk.byteLength === 0 || chunk.byteLength > 64 * 1024 || chunk.byteLength > fileReceiveState.totalSize - fileReceiveState.receivedSize) {
+                        abortTransfer();
+                        return;
+                    }
+                    fileReceiveState.chunks.push(chunk);
+                    fileReceiveState.receivedSize += chunk.byteLength;
                     console.log('📥 [WebRTC] Chunk received:', fileReceiveState.receivedSize, '/', fileReceiveState.totalSize);
                     // 進捗を通知
                     if (this.onFileProgress) {
@@ -219,6 +241,10 @@ class WebRTCManager {
                 }
             } else if (data.type === 'file-end') {
                 if (fileReceiveState.isReceiving) {
+                    if (fileReceiveState.receivedSize !== fileReceiveState.totalSize) {
+                        abortTransfer();
+                        return;
+                    }
                     console.log('📥 [WebRTC] File transfer complete. Assembling chunks...');
                     // チャンクを結合
                     const fileData = new Uint8Array(fileReceiveState.totalSize);
@@ -240,12 +266,14 @@ class WebRTCManager {
                     fileReceiveState.chunks = [];
                 }
             } else if (data.type === 'file') {
+                const fileData = bytesOf(data.data);
+                if (!fileData || fileData.byteLength === 0 || fileData.byteLength > maxFileBytes) { abortTransfer(); return; }
                 console.log('📥 [WebRTC] File data received (legacy single message):', data.fileName, 'Size:', data.data?.length);
                 // レガシー: 古いシングルメッセージ形式でも対応
                 if (this.onFileProgress) {
-                    this.onFileProgress({ fileName: data.fileName, received: data.data?.length || 0, total: data.data?.length || 0 });
+                    this.onFileProgress({ fileName: data.fileName, received: fileData.byteLength, total: fileData.byteLength });
                 }
-                this.onFileReceived(data);
+                this.onFileReceived({ ...data, data: fileData });
             } else if (data.type === 'page-change') {
                 console.log('📄 [WebRTC] Page change received:', data.pageIndex);
                 this.onPageChange({ ...data, fromPeerId: conn.peer });
