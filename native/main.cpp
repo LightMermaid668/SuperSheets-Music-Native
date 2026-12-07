@@ -387,7 +387,12 @@ int main(int argc, char **argv) {
     auto *zoomOut=viewMenu->addAction(QObject::tr("縮小")); zoomOut->setShortcut(QKeySequence::ZoomOut);
     auto *fit=viewMenu->addAction(QObject::tr("画面に合わせる"));
     auto *full=viewMenu->addAction(QObject::tr("フルスクリーン")); full->setCheckable(true); full->setShortcut(QKeySequence(Qt::Key_F11));
+    auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカット")); shortcuts->setShortcut(QKeySequence::HelpContents);
     helpMenu->addAction(updates);
+    QObject::connect(shortcuts,&QAction::triggered,&window,[&window] {
+        QMessageBox::information(&window,QObject::tr("キーボードショートカット"),
+            QObject::tr("楽譜をクリックしてから操作できます。\n\n前のページ: ← / ↑ / PageUp\n次のページ: → / ↓ / PageDown / Space\n最初 / 最後: Home / End\n拡大: + / =　縮小: -\n\nF11: フルスクリーン\n標準の開く・元に戻す操作も利用できます。"));
+    });
     auto refresh=[=,&window] { pageNumber->blockSignals(true); pageNumber->setRange(view->pageCount()?1:0,view->pageCount()); pageNumber->setValue(view->currentPage()); pageNumber->blockSignals(false); pageTotal->setText(" / "+QString::number(view->pageCount())); prev->setEnabled(view->currentPage()>1); next->setEnabled(view->currentPage()+(view->displayMode()==ScoreView::DisplayMode::TwoPages ? 1 : 0)<view->pageCount()); window.statusBar()->showMessage(view->pageCount() ? QObject::tr("ページ %1 / %2").arg(view->currentPage()).arg(view->pageCount()) : QObject::tr("PDFまたは画像を開いてください")); };
     view->onPageChanged=refresh; refresh();
     QObject::connect(open,&QAction::triggered,[=, &window] { QString path=QFileDialog::getOpenFileName(&window,QObject::tr("楽譜を開く"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)"); if (!path.isEmpty()) { if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした")); else { window.setWindowTitle(QFileInfo(path).fileName()+" — SuperSheets Music Native"); view->setFocus(); } } refresh(); });
