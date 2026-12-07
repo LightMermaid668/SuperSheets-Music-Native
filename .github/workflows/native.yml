@@ -37,7 +37,14 @@ jobs:
           version: '6.8.3'
           arch: ${{ matrix.arch }}
           modules: qtwebengine
-      - run: cmake -S native -B build
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S native -B build 2>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content configure.log | Select-Object -Last 40 | ForEach-Object { Write-Output "::error::$_" }
+            exit $LASTEXITCODE
+          }
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --output-on-failure
       - name: Package Windows
