@@ -91,6 +91,8 @@ jobs:
           if (-not $redist) { throw 'Visual C++ redistributable not found' }
           $crtDir = Join-Path $redist.FullName 'x64\Microsoft.VC143.CRT'
           if (-not (Test-Path $crtDir -PathType Container)) { throw 'x64 VC143 CRT directory not found' }
+          $runtimeFiles = @(Get-ChildItem $crtDir -Filter '*.dll' -File)
+          if ($runtimeFiles.Count -eq 0) { throw 'Visual C++ runtime directory contains no DLLs' }
           Copy-Item (Join-Path $crtDir '*.dll') package/windows/
           $requiredRuntime = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
           foreach ($dll in $requiredRuntime) {
@@ -112,10 +114,11 @@ jobs:
           $testDir = Join-Path $env:RUNNER_TEMP 'SuperSheetsInstallTest'
           $installer = Start-Process -FilePath (Resolve-Path SuperSheets-Windows-x64-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$testDir" -Wait -PassThru
           if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
-          foreach ($dll in $requiredRuntime) {
+          foreach ($runtimeFile in $runtimeFiles) {
+            $dll = $runtimeFile.Name
             $installed = Join-Path $testDir $dll
             if (-not (Test-Path $installed -PathType Leaf)) { throw "Installed runtime missing: $dll" }
-            if ((Get-FileHash $installed -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $crtDir $dll) -Algorithm SHA256).Hash) { throw "Installed runtime differs from Visual Studio redistributable: $dll" }
+            if ((Get-FileHash $installed -Algorithm SHA256).Hash -ne (Get-FileHash $runtimeFile.FullName -Algorithm SHA256).Hash) { throw "Installed runtime differs from Visual Studio redistributable: $dll" }
           }
           & "$testDir\SuperSheetsNative.exe" --smoke-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
