@@ -14,8 +14,43 @@ private slots:
     void smoothInk();
     void importAndTools();
     void touchNavigation();
+    void shortcutSettings();
     void versions();
 };
+
+void NativeTests::shortcutSettings() {
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath("settings.ini"),QSettings::IniFormat);
+    auto keys=loadShortcuts(settings); QVERIFY(shortcutConflict(shortcutSpecs(),keys).isEmpty());
+    QMap<QString,QList<QKeySequence>> conflict=keys; conflict["next"]={QKeySequence(Qt::Key_Left)};
+    QVERIFY(!shortcutConflict(shortcutSpecs(),conflict).isEmpty());
+    conflict=keys; conflict["next"]={QKeySequence(Qt::Key_Escape)}; QVERIFY(!shortcutConflict(shortcutSpecs(),conflict).isEmpty());
+    QWidget parent; parent.show(); QAction updates(&parent); bool applied=false;
+    QTimer::singleShot(0,&parent,[&] {
+        auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget()); QVERIFY(dialog);
+        QKeySequenceEdit *next=nullptr;
+        for (auto *editor:dialog->findChildren<QKeySequenceEdit*>()) if (editor->accessibleName()==QObject::tr("次のページ")) next=editor;
+        QVERIFY(next); next->setKeySequence(QKeySequence(Qt::Key_N));
+        auto *buttons=dialog->findChild<QDialogButtonBox*>(); QVERIFY(buttons); buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    showSettings(&parent,settings,&updates,[&] { applied=true; }); QVERIFY(applied);
+    QSettings reloaded(dir.filePath("settings.ini"),QSettings::IniFormat);
+    keys=loadShortcuts(reloaded); QCOMPARE(keys.value("next"),QList<QKeySequence>{QKeySequence(Qt::Key_N)});
+    const QString pdf=dir.filePath("score.pdf");
+    { QPdfWriter writer(pdf); QPainter painter(&writer); painter.drawText(100,100,"1"); QVERIFY(writer.newPage()); painter.drawText(100,100,"2"); }
+    ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(pdf)); view.setNavigationKeys(keys); view.setFocus();
+    QTest::keyClick(&view,Qt::Key_Right); QCOMPARE(view.currentPage(),1);
+    QTest::keyClick(&view,Qt::Key_N); QCOMPARE(view.currentPage(),2);
+    QTest::keyClick(&view,Qt::Key_Left); QCOMPARE(view.currentPage(),1);
+    bool checked=false; QObject::connect(&updates,&QAction::triggered,&parent,[&] { checked=true; });
+    QTimer::singleShot(0,&parent,[&] {
+        auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget()); QVERIFY(dialog);
+        auto *tabs=dialog->findChild<QTabWidget*>(); QVERIFY(tabs); tabs->setCurrentIndex(1);
+        for (auto *button:dialog->findChildren<QPushButton*>()) if (button->text()==QObject::tr("更新を確認")) button->click();
+        dialog->reject();
+    });
+    showSettings(&parent,reloaded,&updates,[] {}); QVERIFY(checked);
+}
 
 void NativeTests::smoothInk() {
     const QVector<QPointF> points{{0,0},{0.5,0},{1,1}};

@@ -13,12 +13,14 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineF>
 #include <QListWidget>
@@ -36,16 +38,22 @@
 #include <QPdfDocument>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QShortcut>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTabletEvent>
+#include <QTabWidget>
+#include <QTabBar>
 #include <QTimer>
 #include <QTouchEvent>
 #include <QToolBar>
+#include <QToolButton>
 #include <QStyle>
 #include <QVersionNumber>
 #include <QVBoxLayout>
@@ -68,6 +76,55 @@ static QPainterPath inkPath(const QVector<QPointF> &points, const QRectF &rect) 
     }
     if (points.size()>1) path.lineTo(map(points.last()));
     return path;
+}
+
+struct ShortcutSpec { QString id, label; QList<QKeySequence> defaults; };
+static QList<ShortcutSpec> shortcutSpecs() {
+    return {
+        {"previous", QObject::tr("前のページ"), {Qt::Key_Left,Qt::Key_Up,Qt::Key_PageUp}},
+        {"next", QObject::tr("次のページ"), {Qt::Key_Right,Qt::Key_Down,Qt::Key_PageDown,Qt::Key_Space}},
+        {"first", QObject::tr("最初のページ"), {Qt::Key_Home}},
+        {"last", QObject::tr("最後のページ"), {Qt::Key_End}},
+        {"zoom_in", QObject::tr("拡大"), {Qt::Key_Plus,Qt::Key_Equal,QKeySequence(QKeySequence::ZoomIn)}},
+        {"zoom_out", QObject::tr("縮小"), {Qt::Key_Minus,QKeySequence(QKeySequence::ZoomOut)}},
+        {"open", QObject::tr("ライブラリ"), QKeySequence::keyBindings(QKeySequence::Open)},
+        {"undo", QObject::tr("取り消し"), QKeySequence::keyBindings(QKeySequence::Undo)},
+        {"redo", QObject::tr("やり直し"), QKeySequence::keyBindings(QKeySequence::Redo)},
+#ifdef Q_OS_MACOS
+        {"fullscreen", QObject::tr("フルスクリーン"), {QKeySequence(Qt::CTRL | Qt::META | Qt::Key_F),QKeySequence(Qt::Key_F11)}}
+#else
+        {"fullscreen", QObject::tr("フルスクリーン"), {Qt::Key_F11}}
+#endif
+    };
+}
+
+static QList<QKeySequence> shortcutKeys(const ShortcutSpec &spec, QSettings &settings) {
+    const QString key="shortcuts/"+spec.id;
+    if (!settings.contains(key)) return spec.defaults;
+    const QString stored=settings.value(key).toString();
+    if (stored.isEmpty()) return {};
+    const QKeySequence parsed=QKeySequence::fromString(stored,QKeySequence::PortableText);
+    return parsed.isEmpty() ? spec.defaults : QList<QKeySequence>{parsed};
+}
+
+static QString shortcutConflict(const QList<ShortcutSpec> &specs, const QMap<QString,QList<QKeySequence>> &keys) {
+    struct Seen { QKeySequence key; QString name; };
+    QList<Seen> seen;
+    seen.append({QKeySequence(Qt::Key_Escape),QObject::tr("フルスクリーンの解除")});
+    for (const auto &key:QKeySequence::keyBindings(QKeySequence::Quit)) seen.append({key,QObject::tr("終了")});
+    for (const auto &spec:specs) for (const auto &key:keys.value(spec.id)) {
+        if (key.isEmpty()) continue;
+        for (const auto &entry:seen) {
+            const auto a=key[0], b=entry.key[0];
+            const bool shiftedAlias=key.count()==1 && entry.key.count()==1 && a.key()==b.key() &&
+                ((a.keyboardModifiers()==Qt::ShiftModifier && b.keyboardModifiers()==Qt::NoModifier) ||
+                 (b.keyboardModifiers()==Qt::ShiftModifier && a.keyboardModifiers()==Qt::NoModifier));
+            if (entry.name!=spec.label && (shiftedAlias || key.matches(entry.key)!=QKeySequence::NoMatch || entry.key.matches(key)!=QKeySequence::NoMatch))
+                return QObject::tr("%1 と %2 に同じキーが設定されています: %3").arg(spec.label,entry.name,key.toString(QKeySequence::NativeText));
+        }
+        seen.append({key,spec.label});
+    }
+    return {};
 }
 
 class ScoreView : public QAbstractScrollArea {
@@ -96,6 +153,7 @@ private:
     qreal pinchDistance=0, pinchZoom=1;
     bool dirtyBeforeTouch=false, tabletActive=false;
     QColor color = Qt::red;
+    QMap<QString,QList<QKeySequence>> navigationKeys;
     Tool tool=Tool::View;
     double penWidth=0.003;
     QVector<QVector<Stroke>> redoBeforeGesture;
@@ -286,16 +344,17 @@ protected:
         QAbstractScrollArea::wheelEvent(event);
     }
     void keyPressEvent(QKeyEvent *event) override {
-        if (count && (event->modifiers()==Qt::NoModifier || event->modifiers()==Qt::ShiftModifier)) {
-            switch (event->key()) {
-            case Qt::Key_Left: case Qt::Key_Up: case Qt::Key_PageUp: changePage(-1); break;
-            case Qt::Key_Right: case Qt::Key_Down: case Qt::Key_PageDown: case Qt::Key_Space: changePage(1); break;
-            case Qt::Key_Home: goToPage(0); break;
-            case Qt::Key_End: goToPage(count-1); break;
-            case Qt::Key_Plus: case Qt::Key_Equal: setZoom(zoom*1.2); break;
-            case Qt::Key_Minus: setZoom(zoom/1.2); break;
-            default: QAbstractScrollArea::keyPressEvent(event); return;
-            }
+        if (count) {
+            const QKeySequence pressed(event->keyCombination());
+            const QKeySequence withoutShift(QKeyCombination(event->modifiers() & ~Qt::ShiftModifier,Qt::Key(event->key())));
+            auto matches=[&](const QString &id) { const auto keys=navigationKeys.value(id); return keys.contains(pressed) || ((event->modifiers()==Qt::ShiftModifier) && keys.contains(withoutShift)); };
+            if (matches("previous")) changePage(-1);
+            else if (matches("next")) changePage(1);
+            else if (matches("first")) goToPage(0);
+            else if (matches("last")) goToPage(count-1);
+            else if (matches("zoom_in")) setZoom(zoom*1.2);
+            else if (matches("zoom_out")) setZoom(zoom/1.2);
+            else { QAbstractScrollArea::keyPressEvent(event); return; }
             event->accept(); return;
         }
         QAbstractScrollArea::keyPressEvent(event);
@@ -379,6 +438,7 @@ public:
     std::function<void()> onPageChanged;
     std::function<void()> onTopTap;
     explicit ScoreView(QWidget *parent=nullptr, const QString &root={}) : QAbstractScrollArea(parent), storageRoot(root) {
+        for (const auto &spec:shortcutSpecs()) navigationKeys.insert(spec.id,spec.defaults);
         setMinimumSize(200,200);
         setFocusPolicy(Qt::StrongFocus);
         viewport()->setAttribute(Qt::WA_AcceptTouchEvents);
@@ -459,6 +519,7 @@ public:
     }
     void setZoom(double value) { if (!save()) return; zoom=qBound(0.5,value,3.0); renderPage(); if (mode==DisplayMode::Continuous && count) verticalScrollBar()->setValue(qRound(pageRects.value(page).top())); }
     double zoomFactor() const { return zoom; }
+    void setNavigationKeys(const QMap<QString,QList<QKeySequence>> &keys) { navigationKeys=keys; }
     void setTool(Tool value) { if (drawing) endStroke(); tool=value; penEnabled=value!=Tool::View; viewport()->setCursor(penEnabled ? Qt::CrossCursor : Qt::ArrowCursor); }
     void setPen(bool on) { setTool(on?Tool::Pen:Tool::View); }
     void setPenWidth(double value) { penWidth=qBound(0.001,value,0.02); }
@@ -530,22 +591,79 @@ static bool isNewerRelease(const QByteArray &body, const QString &current) {
     return false;
 }
 
+static QMap<QString,QList<QKeySequence>> loadShortcuts(QSettings &settings) {
+    QMap<QString,QList<QKeySequence>> result;
+    const auto specs=shortcutSpecs();
+    for (const auto &spec:specs) result.insert(spec.id,shortcutKeys(spec,settings));
+    if (!shortcutConflict(specs,result).isEmpty()) {
+        for (const auto &spec:specs) result[spec.id]=spec.defaults;
+    }
+    return result;
+}
+
+static void showSettings(QWidget *parent, QSettings &settings, QAction *updates, const std::function<void()> &apply) {
+    QDialog dialog(parent); dialog.setWindowTitle(QObject::tr("設定")); dialog.resize(580,620);
+    auto *layout=new QVBoxLayout(&dialog); auto *tabs=new QTabWidget(&dialog); layout->addWidget(tabs);
+    auto *scroll=new QScrollArea(tabs); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
+    auto *shortcutPage=new QWidget(scroll); auto *form=new QFormLayout(shortcutPage); form->setVerticalSpacing(10);
+    auto *description=new QLabel(QObject::tr("楽譜上で使うキーやアプリの操作を変更できます。×で無効化できます。初期値に戻すと標準の複数キーも復元します。"),shortcutPage);
+    description->setWordWrap(true); form->addRow(description);
+    const auto specs=shortcutSpecs(); const auto current=loadShortcuts(settings);
+    QMap<QString,QKeySequenceEdit*> editors;
+    for (const auto &spec:specs) {
+        auto *editor=new QKeySequenceEdit(shortcutPage); editor->setMaximumSequenceLength(1); editor->setClearButtonEnabled(true); editor->setMinimumHeight(40);
+        const auto keys=current.value(spec.id); if (!keys.isEmpty()) editor->setKeySequence(keys.first());
+        editor->setAccessibleName(spec.label); form->addRow(spec.label,editor); editors.insert(spec.id,editor);
+    }
+    scroll->setWidget(shortcutPage); tabs->addTab(scroll,QObject::tr("ショートカット"));
+    auto *updatePage=new QWidget(tabs); auto *updateLayout=new QVBoxLayout(updatePage);
+    auto *version=new QLabel(QObject::tr("現在のバージョン: %1").arg(QStringLiteral(SUPERSHEETS_VERSION)),updatePage); updateLayout->addWidget(version);
+    auto *explanation=new QLabel(QObject::tr("GitHubで新しいベータ版を確認します。新しい版があればダウンロードページを開きます。インストールは手動で行います。"),updatePage); explanation->setWordWrap(true); updateLayout->addWidget(explanation);
+    auto *check=new QPushButton(QObject::tr("更新を確認"),updatePage); check->setEnabled(updates->isEnabled()); check->setMinimumHeight(42); updateLayout->addWidget(check,0,Qt::AlignLeft); updateLayout->addStretch();
+    QObject::connect(check,&QPushButton::clicked,updates,&QAction::trigger);
+    QObject::connect(updates,&QAction::changed,&dialog,[check,updates] { check->setEnabled(updates->isEnabled()); });
+    tabs->addTab(updatePage,QObject::tr("アップデート"));
+    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel|QDialogButtonBox::RestoreDefaults,&dialog); layout->addWidget(buttons);
+    for (auto *button:buttons->buttons()) button->setMinimumHeight(40);
+    QObject::connect(buttons->button(QDialogButtonBox::RestoreDefaults),&QPushButton::clicked,&dialog,[&] {
+        for (const auto &spec:specs) editors[spec.id]->setKeySequence(spec.defaults.isEmpty()?QKeySequence():spec.defaults.first());
+    });
+    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,[&] {
+        QMap<QString,QList<QKeySequence>> chosen;
+        for (const auto &spec:specs) {
+            const auto value=editors[spec.id]->keySequence();
+            if (!spec.defaults.isEmpty() && value==spec.defaults.first()) chosen[spec.id]=spec.defaults;
+            else if (!value.isEmpty()) chosen[spec.id]={value};
+        }
+        const QString conflict=shortcutConflict(specs,chosen);
+        if (!conflict.isEmpty()) { QMessageBox::warning(&dialog,QObject::tr("ショートカットの重複"),conflict); return; }
+        for (const auto &spec:specs) {
+            const auto value=editors[spec.id]->keySequence(); const QString key="shortcuts/"+spec.id;
+            if (!spec.defaults.isEmpty() && value==spec.defaults.first()) settings.remove(key);
+            else settings.setValue(key,value.toString(QKeySequence::PortableText));
+        }
+        settings.sync();
+        if (settings.status()!=QSettings::NoError) { QMessageBox::warning(&dialog,QObject::tr("保存エラー"),QObject::tr("設定を保存できませんでした。")); return; }
+        apply(); dialog.accept();
+    });
+    dialog.exec();
+}
+
 #ifndef SUPERSHEETS_TEST
 int main(int argc, char **argv) {
     QApplication app(argc,argv); app.setApplicationName("SuperSheetsNative");
     app.setWindowIcon(QIcon(":/icons/android-chrome-512x512.png"));
     MainWindow window; window.setWindowTitle("SuperSheets Music Native");
-    auto *view=new ScoreView; window.view=view; window.setCentralWidget(view);
-    auto *toolbar=window.addToolBar(QObject::tr("楽譜"));
-    toolbar->setObjectName("scoreToolbar"); toolbar->setMovable(false); toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    auto *view=new ScoreView; window.view=view;
     auto *fileMenu=window.menuBar()->addMenu(QObject::tr("ファイル"));
     auto *viewMenu=window.menuBar()->addMenu(QObject::tr("表示"));
     auto *editMenu=window.menuBar()->addMenu(QObject::tr("書き込み"));
     auto *helpMenu=window.menuBar()->addMenu(QObject::tr("ヘルプ"));
     auto makeAction=[&window](const QString &text, QStyle::StandardPixmap icon) { return new QAction(window.style()->standardIcon(icon),text,&window); };
-    auto *open=makeAction(QObject::tr("ライブラリ"),QStyle::SP_DialogOpenButton); open->setShortcut(QKeySequence::Open);
-    auto *prev=makeAction(QObject::tr("前"),QStyle::SP_ArrowBack); prev->setToolTip(QObject::tr("前のページ（← / ↑ / PageUp）"));
-    auto *next=makeAction(QObject::tr("次"),QStyle::SP_ArrowForward); next->setToolTip(QObject::tr("次のページ（→ / ↓ / PageDown / Space）"));
+    auto *open=makeAction(QObject::tr("ライブラリ"),QStyle::SP_DialogOpenButton);
+    auto *prev=makeAction(QObject::tr("前"),QStyle::SP_ArrowBack); prev->setToolTip(QObject::tr("前のページ"));
+    auto *next=makeAction(QObject::tr("次"),QStyle::SP_ArrowForward); next->setToolTip(QObject::tr("次のページ"));
     auto *pen=new QAction(QObject::tr("ペン"),&window); pen->setCheckable(true);
     auto *reading=new QAction(QObject::tr("閲覧"),&window); reading->setCheckable(true); reading->setChecked(true);
     auto *highlighter=new QAction(QObject::tr("マーカー"),&window); highlighter->setCheckable(true);
@@ -553,71 +671,103 @@ int main(int argc, char **argv) {
     auto *tools=new QActionGroup(&window); tools->setExclusive(true);
     for (auto *action : {reading,pen,highlighter,eraser}) tools->addAction(action);
     auto *color=new QAction(QObject::tr("ペンの色"),&window);
-    auto *undo=new QAction(QObject::tr("書き込みを取り消す"),&window); undo->setShortcut(QKeySequence::Undo);
-    auto *redo=new QAction(QObject::tr("やり直す"),&window); redo->setShortcuts(QKeySequence::Redo);
+    auto *undo=new QAction(QObject::tr("書き込みを取り消す"),&window);
+    auto *redo=new QAction(QObject::tr("やり直す"),&window);
     auto *updates=new QAction(QObject::tr("更新を確認"),&window);
     auto *pageNumber=new QSpinBox(&window); pageNumber->setRange(0,0); pageNumber->setPrefix(QObject::tr("ページ "));
+    pageNumber->setMinimumHeight(42);
     pageNumber->setAccessibleName(QObject::tr("表示ページ"));
     auto *pageTotal=new QLabel(" / 0",&window);
     fileMenu->addAction(open);
     auto *quit=fileMenu->addAction(QObject::tr("終了")); quit->setMenuRole(QAction::QuitRole); quit->setShortcut(QKeySequence::Quit);
     QObject::connect(quit,&QAction::triggered,&window,&QWidget::close);
-    toolbar->addAction(open); toolbar->addSeparator();
-    toolbar->addAction(prev); toolbar->addWidget(pageNumber); toolbar->addWidget(pageTotal); toolbar->addAction(next); toolbar->addSeparator();
+    auto *central=new QWidget(&window); window.setCentralWidget(central);
+    auto *mainLayout=new QVBoxLayout(central); mainLayout->setContentsMargins(0,0,0,0); mainLayout->setSpacing(0);
+    auto *header=new QWidget(central); auto *headerLayout=new QHBoxLayout(header); headerLayout->setContentsMargins(16,4,16,4);
+    auto *navigation=new QTabBar(header); navigation->setExpanding(false); navigation->addTab(QObject::tr("ホーム")); navigation->addTab(QObject::tr("楽譜"));
+    navigation->setStyleSheet("QTabBar::tab { min-height: 36px; min-width: 80px; padding: 3px 12px; }");
+    headerLayout->addWidget(navigation); headerLayout->addStretch(); mainLayout->addWidget(header);
+    auto *stack=new QStackedWidget(central); mainLayout->addWidget(stack,1);
+    auto *home=new QWidget(stack); auto *homeOuter=new QVBoxLayout(home); homeOuter->setContentsMargins(24,20,24,20);
+    auto *homeContent=new QWidget(home); homeContent->setMaximumWidth(900); auto *homeLayout=new QVBoxLayout(homeContent); homeLayout->setSpacing(14);
+    auto *welcome=new QLabel(QObject::tr("あなたの楽譜"),homeContent); QFont heading=welcome->font(); heading.setPointSizeF(heading.pointSizeF()+8); heading.setBold(true); welcome->setFont(heading); homeLayout->addWidget(welcome);
+    auto *hint=new QLabel(QObject::tr("PDFや画像を取り込んで、楽譜を開きましょう。"),homeContent); hint->setWordWrap(true); homeLayout->addWidget(hint);
+    auto *homeButtons=new QHBoxLayout; auto *importButton=new QPushButton(QObject::tr("楽譜をインポート…"),homeContent); importButton->setMinimumHeight(48); importButton->setIcon(window.style()->standardIcon(QStyle::SP_DialogOpenButton)); homeButtons->addWidget(importButton);
+    auto *openButton=new QPushButton(QObject::tr("選択した楽譜を開く"),homeContent); openButton->setMinimumHeight(48); homeButtons->addWidget(openButton); homeButtons->addStretch(); homeLayout->addLayout(homeButtons);
+    auto *libraryLabel=new QLabel(QObject::tr("ライブラリ"),homeContent); QFont subheading=libraryLabel->font(); subheading.setPointSizeF(subheading.pointSizeF()+2); subheading.setBold(true); libraryLabel->setFont(subheading); homeLayout->addWidget(libraryLabel);
+    auto *library=new QListWidget(homeContent); library->setAccessibleName(QObject::tr("楽譜ライブラリ")); library->setStyleSheet("QListWidget::item { padding: 12px; }"); homeLayout->addWidget(library,1);
+    auto *emptyHint=new QLabel(QObject::tr("楽譜をインポートするとここに表示されます。"),homeContent); emptyHint->setWordWrap(true); homeLayout->addWidget(emptyHint);
+    homeOuter->addWidget(homeContent,1,Qt::AlignHCenter); stack->addWidget(home);
+    auto *reader=new QWidget(stack); auto *readerLayout=new QVBoxLayout(reader); readerLayout->setContentsMargins(0,0,0,0); readerLayout->setSpacing(0);
+    auto makeToolbar=[&](QWidget *parent) { auto *bar=new QToolBar(parent); bar->setMovable(false); bar->setIconSize(QSize(22,22)); bar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon); bar->setStyleSheet("QToolBar { spacing: 6px; padding: 4px 8px; border: 0; }"); return bar; };
+    auto *pageToolbar=makeToolbar(reader); pageToolbar->addAction(prev); pageToolbar->addWidget(pageNumber); pageToolbar->addWidget(pageTotal); pageToolbar->addAction(next); readerLayout->addWidget(pageToolbar);
+    auto *toolTabs=new QTabWidget(reader); auto *displayToolbar=makeToolbar(toolTabs); auto *inkToolbar=makeToolbar(toolTabs);
+    toolTabs->addTab(displayToolbar,QObject::tr("表示")); toolTabs->addTab(inkToolbar,QObject::tr("書き込み"));
+    toolTabs->setStyleSheet("QTabBar::tab { min-height: 34px; min-width: 72px; padding: 2px 12px; }");
+    readerLayout->addWidget(toolTabs); readerLayout->addWidget(view,1); stack->addWidget(reader);
+    QObject::connect(navigation,&QTabBar::currentChanged,stack,[=](int index) { stack->setCurrentIndex(index); if (index==1) view->setFocus(); else library->setFocus(); });
     auto *modes=new QActionGroup(&window); modes->setExclusive(true);
     auto addMode=[&](const QString &name, ScoreView::DisplayMode mode, bool selected) {
         auto *action=viewMenu->addAction(name); action->setCheckable(true); action->setChecked(selected); modes->addAction(action);
         QObject::connect(action,&QAction::triggered,view,[view,mode] { view->setDisplayMode(mode); });
-        toolbar->addAction(action);
+        displayToolbar->addAction(action);
     };
     addMode(QObject::tr("1ページ"),ScoreView::DisplayMode::Single,true);
     addMode(QObject::tr("見開き"),ScoreView::DisplayMode::TwoPages,false);
     addMode(QObject::tr("縦スクロール"),ScoreView::DisplayMode::Continuous,false);
-    toolbar->addSeparator();
-    for (auto *action : {reading,pen,highlighter,eraser,color,undo,redo}) { toolbar->addAction(action); editMenu->addAction(action); }
-    auto *width=new QDoubleSpinBox(&window); width->setRange(0.1,2.0); width->setSingleStep(0.1); width->setDecimals(1); width->setValue(0.3); width->setSuffix(" %"); width->setToolTip(QObject::tr("ページ幅に対するペンの太さ")); width->setAccessibleName(QObject::tr("ペンの太さ")); toolbar->addWidget(width);
+    for (auto *action : {reading,pen,highlighter,eraser,color,undo,redo}) { inkToolbar->addAction(action); editMenu->addAction(action); }
+    auto *width=new QDoubleSpinBox(&window); width->setRange(0.1,2.0); width->setSingleStep(0.1); width->setDecimals(1); width->setValue(0.3); width->setSuffix(" %"); width->setToolTip(QObject::tr("ページ幅に対するペンの太さ")); width->setAccessibleName(QObject::tr("ペンの太さ")); width->setMinimumHeight(42); inkToolbar->addWidget(width);
     QObject::connect(width,qOverload<double>(&QDoubleSpinBox::valueChanged),view,[view](double value) { view->setPenWidth(value/100.0); });
     viewMenu->addSeparator();
-    auto *zoomIn=viewMenu->addAction(QObject::tr("拡大")); zoomIn->setShortcut(QKeySequence::ZoomIn);
-    auto *zoomOut=viewMenu->addAction(QObject::tr("縮小")); zoomOut->setShortcut(QKeySequence::ZoomOut);
+    auto *zoomIn=viewMenu->addAction(QObject::tr("拡大"));
+    auto *zoomOut=viewMenu->addAction(QObject::tr("縮小"));
     auto *fit=viewMenu->addAction(QObject::tr("画面に合わせる"));
     auto *full=viewMenu->addAction(QObject::tr("フルスクリーン")); full->setCheckable(true); window.fullscreenAction=full;
-#ifdef Q_OS_MACOS
-    full->setShortcuts({QKeySequence(Qt::CTRL | Qt::META | Qt::Key_F),QKeySequence(Qt::Key_F11)});
-#else
-    full->setShortcut(QKeySequence(Qt::Key_F11));
-#endif
-    auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカット")); shortcuts->setShortcut(QKeySequence::HelpContents);
+    displayToolbar->addSeparator(); displayToolbar->addAction(zoomOut); displayToolbar->addAction(zoomIn); displayToolbar->addAction(fit); displayToolbar->addAction(full);
+    auto *preferences=new QAction(QObject::tr("設定…"),&window); preferences->setMenuRole(QAction::PreferencesRole); fileMenu->addAction(preferences);
+    auto *preferencesButton=new QToolButton(header); preferencesButton->setDefaultAction(preferences); preferencesButton->setToolButtonStyle(Qt::ToolButtonTextOnly); preferencesButton->setMinimumSize(80,42); headerLayout->addWidget(preferencesButton);
+    for (auto *bar:{pageToolbar,displayToolbar,inkToolbar}) for (auto *button:bar->findChildren<QToolButton*>()) button->setMinimumSize(58,42);
+    auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカットの設定…"));
     helpMenu->addAction(updates);
-    QObject::connect(shortcuts,&QAction::triggered,&window,[&window] {
-        QMessageBox::information(&window,QObject::tr("キーボードショートカット"),
-            QObject::tr("楽譜をクリックしてから操作できます。\n\n前のページ: ← / ↑ / PageUp\n次のページ: → / ↓ / PageDown / Space\n最初 / 最後: Home / End\n拡大: + / =　縮小: -\n\nF11: フルスクリーン\n標準の開く・元に戻す操作も利用できます。"));
-    });
+    QSettings settings(QSettings::IniFormat,QSettings::UserScope,QStringLiteral("SuperSheets"),QStringLiteral("SuperSheetsNative"));
+    auto applyShortcuts=[&] {
+        const auto keys=loadShortcuts(settings); view->setNavigationKeys(keys);
+        open->setShortcuts(keys.value("open")); undo->setShortcuts(keys.value("undo")); redo->setShortcuts(keys.value("redo")); full->setShortcuts(keys.value("fullscreen"));
+    };
+    applyShortcuts();
+    auto showPreferences=[&] { showSettings(&window,settings,updates,applyShortcuts); };
+    QObject::connect(preferences,&QAction::triggered,&window,showPreferences);
+    QObject::connect(shortcuts,&QAction::triggered,&window,showPreferences);
     auto refresh=[=,&window] { pageNumber->blockSignals(true); pageNumber->setRange(view->pageCount()?1:0,view->pageCount()); pageNumber->setValue(view->currentPage()); pageNumber->blockSignals(false); pageTotal->setText(" / "+QString::number(view->pageCount())); prev->setEnabled(view->currentPage()>1); next->setEnabled(view->currentPage()+(view->displayMode()==ScoreView::DisplayMode::TwoPages ? 1 : 0)<view->pageCount()); window.statusBar()->showMessage(view->pageCount() ? QObject::tr("ページ %1 / %2").arg(view->currentPage()).arg(view->pageCount()) : QObject::tr("PDFまたは画像を開いてください")); };
     view->onPageChanged=refresh; refresh();
-    QObject::connect(open,&QAction::triggered,[=, &window] {
-        const QString root=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        QDialog dialog(&window); dialog.setWindowTitle(QObject::tr("楽譜ライブラリ")); dialog.resize(520,420);
-        auto *layout=new QVBoxLayout(&dialog); auto *list=new QListWidget(&dialog); layout->addWidget(list);
-        auto *buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel,&dialog);
-        auto *import=buttons->addButton(QObject::tr("インポート…"),QDialogButtonBox::ActionRole); layout->addWidget(buttons);
-        auto populate=[&] { list->clear(); QDir dir(root+"/library"); for (const auto &name:dir.entryList(QDir::Files,QDir::Name)) { if (name.size()<66 || name[64]!='-') continue; auto *item=new QListWidgetItem(name.mid(65),list); item->setData(Qt::UserRole,dir.filePath(name)); } };
-        populate();
-        QObject::connect(import,&QPushButton::clicked,&dialog,[&] {
-            const QString source=QFileDialog::getOpenFileName(&dialog,QObject::tr("楽譜をインポート"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)");
-            if (source.isEmpty()) return;
-            QString error; const QString path=importScore(source,root,&error);
-            if (path.isEmpty()) { QMessageBox::warning(&dialog,QObject::tr("インポートできません"),error); return; }
-            populate(); for (int i=0;i<list->count();++i) if (list->item(i)->data(Qt::UserRole).toString()==path) list->setCurrentRow(i);
-        });
-        QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
-        QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-        QObject::connect(list,&QListWidget::itemDoubleClicked,&dialog,[&](QListWidgetItem *) { dialog.accept(); });
-        if (dialog.exec()==QDialog::Accepted && list->currentItem()) {
-            const QString path=list->currentItem()->data(Qt::UserRole).toString();
-            if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした"));
-            else { window.setWindowTitle(list->currentItem()->text()+" — SuperSheets Music Native"); view->setFocus(); }
-        } refresh();
+    const QString libraryRoot=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    auto populateLibrary=[=] {
+        library->clear(); QDir dir(libraryRoot+"/library");
+        for (const auto &name:dir.entryList(QDir::Files,QDir::Name)) {
+            if (name.size()<66 || name[64]!='-') continue;
+            auto *item=new QListWidgetItem(name.mid(65),library); item->setData(Qt::UserRole,dir.filePath(name));
+        }
+        emptyHint->setVisible(library->count()==0); openButton->setEnabled(false);
+    };
+    auto openSelected=[=,&window] {
+        if (!library->currentItem()) return;
+        const QString path=library->currentItem()->data(Qt::UserRole).toString();
+        if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした"));
+        else { window.setWindowTitle(library->currentItem()->text()+" — SuperSheets Music Native"); navigation->setCurrentIndex(1); view->setFocus(); }
+        refresh();
+    };
+    populateLibrary();
+    QObject::connect(open,&QAction::triggered,&window,[=] { navigation->setCurrentIndex(0); library->setFocus(); });
+    QObject::connect(library,&QListWidget::currentItemChanged,&window,[=](QListWidgetItem *item) { openButton->setEnabled(item!=nullptr); });
+    QObject::connect(library,&QListWidget::itemDoubleClicked,&window,[=](QListWidgetItem *) { openSelected(); });
+    QObject::connect(openButton,&QPushButton::clicked,&window,openSelected);
+    QObject::connect(importButton,&QPushButton::clicked,&window,[=,&window] {
+        const QString source=QFileDialog::getOpenFileName(&window,QObject::tr("楽譜をインポート"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)");
+        if (source.isEmpty()) return;
+        QString error; const QString path=importScore(source,libraryRoot,&error);
+        if (path.isEmpty()) { QMessageBox::warning(&window,QObject::tr("インポートできません"),error); return; }
+        populateLibrary(); for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) library->setCurrentRow(i);
+        openSelected();
     });
     QObject::connect(prev,&QAction::triggered,[=] { view->changePage(-1); });
     QObject::connect(next,&QAction::triggered,[=] { view->changePage(1); });
@@ -635,8 +785,8 @@ int main(int argc, char **argv) {
     QObject::connect(full,&QAction::toggled,&window,[&window](bool enabled) { window.setWindowState(enabled ? window.windowState() | Qt::WindowFullScreen : window.windowState() & ~Qt::WindowFullScreen); });
     auto *escape=new QShortcut(QKeySequence(Qt::Key_Escape),&window); escape->setEnabled(false);
     QObject::connect(escape,&QShortcut::activated,&window,[&window] { window.showNormal(); });
-    window.onFullscreenChanged=[=,&window](bool enabled) { toolbar->setVisible(!enabled); window.statusBar()->setVisible(!enabled); escape->setEnabled(enabled); };
-    view->onTopTap=[=,&window] { if (window.isFullScreen()) toolbar->setVisible(!toolbar->isVisible()); };
+    window.onFullscreenChanged=[=,&window](bool enabled) { header->setVisible(!enabled); pageToolbar->setVisible(!enabled); toolTabs->setVisible(!enabled); window.statusBar()->setVisible(!enabled); escape->setEnabled(enabled); };
+    view->onTopTap=[=,&window] { if (window.isFullScreen()) { const bool show=!header->isVisible(); header->setVisible(show); pageToolbar->setVisible(show); toolTabs->setVisible(show); } };
     auto *network = new QNetworkAccessManager(&window);
     QObject::connect(updates,&QAction::triggered,&window,[network,updates,&window] {
         updates->setEnabled(false);
@@ -648,14 +798,15 @@ int main(int argc, char **argv) {
         auto *reply=network->get(request);
         QObject::connect(reply,&QNetworkReply::finished,&window,[reply,updates,&window] {
             updates->setEnabled(true);
+            QWidget *messageParent=QApplication::activeModalWidget(); if (!messageParent) messageParent=&window;
             const auto status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             if (reply->error()!=QNetworkReply::NoError || status!=200 || reply->bytesAvailable()>1024*1024) {
-                QMessageBox::warning(&window,QObject::tr("更新の確認"),QObject::tr("GitHubのリリースを確認できませんでした。通信状態をご確認ください。"));
+                QMessageBox::warning(messageParent,QObject::tr("更新の確認"),QObject::tr("GitHubのリリースを確認できませんでした。通信状態をご確認ください。"));
             } else if (isNewerRelease(reply->readAll(), QStringLiteral(SUPERSHEETS_VERSION))) {
-                if (QMessageBox::question(&window,QObject::tr("更新があります"),QObject::tr("新しいバージョンがあります。GitHubのダウンロードページを開きますか？")) == QMessageBox::Yes)
+                if (QMessageBox::question(messageParent,QObject::tr("更新があります"),QObject::tr("新しいバージョンがあります。GitHubのダウンロードページを開きますか？")) == QMessageBox::Yes)
                     QDesktopServices::openUrl(QUrl("https://github.com/LightMermaid668/SuperSheets-Music-Native/releases"));
             } else {
-                QMessageBox::information(&window,QObject::tr("更新の確認"),QObject::tr("新しいバージョンはありません。"));
+                QMessageBox::information(messageParent,QObject::tr("更新の確認"),QObject::tr("新しいバージョンはありません。"));
             }
             reply->deleteLater();
         });
