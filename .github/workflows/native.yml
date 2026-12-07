@@ -96,6 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::macOS packaging failed at line $LINENO: $BASH_COMMAND"' ERR
           macdeployqt build/SuperSheetsNative.app
           test -s build/SuperSheetsNative.app/Contents/Resources/AppIcon.icns
           /usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' build/SuperSheetsNative.app/Contents/Info.plist | grep -q AppIcon
