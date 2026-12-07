@@ -1,0 +1,72 @@
+name: Native build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check JavaScript syntax
+        run: |
+          node --check supersheetsmusic/app.js
+          node --check supersheetsmusic/webrtc-manager.js
+          node --check supersheetsmusic/sw.js
+          node --check supersheetsmusic/_worker.js
+      - name: Check web manifests
+        run: |
+          node -e "for (const f of ['supersheetsmusic/manifest.json','supersheetsmusic/icons/site.webmanifest']) JSON.parse(require('fs').readFileSync(f, 'utf8'))"
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: win64_msvc2022_64
+          - os: macos-14-arm64
+            arch: clang_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: ${{ matrix.arch }}
+          modules: qtwebengine
+      - run: cmake -S native -B build
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package/windows | Out-Null
+          Copy-Item build/Release/SuperSheetsNative.exe package/windows/
+          windeployqt --release --no-translations package/windows/SuperSheetsNative.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:QT_PLUGIN_PATH,Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & package/windows/SuperSheetsNative.exe --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item native/README.md package/windows/README.md
+          Compress-Archive -Path package/windows/* -DestinationPath SuperSheets-Windows-x64.zip
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          macdeployqt build/SuperSheetsNative.app
+          env -u QT_PLUGIN_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH build/SuperSheetsNative.app/Contents/MacOS/SuperSheetsNative --smoke-test
+          mkdir -p package/macos
+          cp -R build/SuperSheetsNative.app package/macos/
+          cp native/README.md package/macos/README.md
+          ditto -c -k --sequesterRsrc --keepParent package/macos SuperSheets-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperSheets-${{ matrix.os }}
+          path: SuperSheets-*.zip
+          if-no-files-found: error

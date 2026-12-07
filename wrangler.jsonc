@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "supersheetsmusic",
+  "compatibility_date": "2026-07-03",
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "supersheetsmusic"
+  },
+  "compatibility_flags": [
+    "nodejs_compat"
+  ]
+}

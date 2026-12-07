@@ -1,0 +1,70 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build outputs (exclude pdfjs-dist/build)
+dist/
+*.min.js
+*.min.css
+
+# OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# IDE files
+.vscode/
+.idea/
+*.sublime-*
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.log
+
+# Environment files
+.env
+.env.local
+.env.production
+
+# Cache
+.cache/
+*.cache
+
+# Coverage reports
+coverage/
+.nyc_output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+venv/
+
+# Test files
+test-*.jpg
+test-*.pdf
+test-*.png
+
+# Downloaded library archives
+pdfjs-*.zip
+
+# PDF.js web viewer (we only need the build directory)
+pdfjs-dist/web/
+
+# Old backup files
+*-old.js
+*-old.md
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example
