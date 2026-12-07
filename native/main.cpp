@@ -6,6 +6,10 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -16,37 +20,60 @@
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineF>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QNativeGestureEvent>
 #include <QMenuBar>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPainterPathStroker>
 #include <QPdfDocument>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QStandardPaths>
 #include <QTabletEvent>
 #include <QTimer>
+#include <QTouchEvent>
 #include <QToolBar>
 #include <QStyle>
 #include <QVersionNumber>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWheelEvent>
 #include <QtMath>
 #include <functional>
 
-struct Stroke { QColor color; QVector<QPointF> points; };
+struct Stroke { QColor color; QVector<QPointF> points; double width=0.003; };
+
+static QPainterPath inkPath(const QVector<QPointF> &points, const QRectF &rect) {
+    QPainterPath path;
+    if (points.isEmpty()) return path;
+    auto map = [&rect](const QPointF &p) { return rect.topLeft()+QPointF(p.x()*rect.width(),p.y()*rect.height()); };
+    path.moveTo(map(points.first()));
+    if (points.size()==2) { path.lineTo(map(points.last())); return path; }
+    for (int i=1; i+1<points.size(); ++i) {
+        const QPointF next=(points[i]+points[i+1])/2;
+        path.quadTo(map(points[i]),map(next));
+    }
+    if (points.size()>1) path.lineTo(map(points.last()));
+    return path;
+}
 
 class ScoreView : public QAbstractScrollArea {
 public:
     enum class DisplayMode { Single, TwoPages, Continuous };
+    enum class Tool { View, Pen, Highlighter, Eraser };
 private:
     QPdfDocument pdf;
     QImage original;
@@ -54,6 +81,7 @@ private:
     QVector<QRectF> pageRects;
     QVector<QSizeF> pageSizes;
     QMap<int, QVector<Stroke>> pages;
+    QMap<int, QVector<QVector<Stroke>>> undoHistory, redoHistory;
     QString storage, storageRoot;
     int page = 0, count = 0;
     bool drawing = false, penEnabled = false, dirty = false;
@@ -61,7 +89,37 @@ private:
     DisplayMode mode = DisplayMode::Single;
     double zoom = 1.0;
     bool rebuilding = false;
+    enum class TouchMode { Idle, Pending, Ink, Scroll, Pinch, Suppressed };
+    TouchMode touchMode=TouchMode::Idle;
+    QPointF touchStart, touchLast;
+    QElapsedTimer touchTimer;
+    qreal pinchDistance=0, pinchZoom=1;
+    bool dirtyBeforeTouch=false, tabletActive=false;
     QColor color = Qt::red;
+    Tool tool=Tool::View;
+    double penWidth=0.003;
+    QVector<QVector<Stroke>> redoBeforeGesture;
+    bool gestureChanged=false;
+    void checkpoint(int index) {
+        auto &history=undoHistory[index]; history.append(pages[index]);
+        if (history.size()>30) history.removeFirst();
+        redoHistory[index].clear();
+    }
+    void eraseAt(const QPointF &pos) {
+        if (!drawing || drawingPage<0) return;
+        auto &strokes=pages[drawingPage]; const QRectF rect=pageViewportRect(drawingPage);
+        for (int i=strokes.size()-1;i>=0;--i) {
+            const auto &stroke=strokes[i];
+            QPainterPathStroker stroker; stroker.setWidth(qMax(18.0,rect.width()*stroke.width+12));
+            const QPointF dot=rect.topLeft()+QPointF(stroke.points.first().x()*rect.width(),stroke.points.first().y()*rect.height());
+            if ((stroke.points.size()==1 && QLineF(dot,pos).length()<stroker.width()/2) ||
+                (stroke.points.size()>1 && stroker.createStroke(inkPath(stroke.points,rect)).contains(pos))) {
+                if (!gestureChanged) checkpoint(drawingPage);
+                gestureChanged=true; strokes.removeAt(i); dirty=true; viewport()->update();
+                break;
+            }
+        }
+    }
     QPointF contentPoint(const QPointF &p) const { return p + QPointF(horizontalScrollBar()->value(), verticalScrollBar()->value()); }
     QPointF normalized(const QPointF &p, int pageIndex) const {
         const QRectF r = pageRects.value(pageIndex);
@@ -78,7 +136,7 @@ private:
             for (const auto &s : it.value()) {
                 QJsonArray points;
                 for (const auto &p : s.points) points.append(QJsonArray{p.x(), p.y()});
-                strokes.append(QJsonObject{{"color", s.color.name()}, {"points", points}});
+                strokes.append(QJsonObject{{"color", s.color.name(QColor::HexArgb)}, {"width",s.width}, {"points", points}});
             }
             root.insert(QString::number(it.key()), strokes);
         }
@@ -143,15 +201,90 @@ private:
     void beginStroke(const QPointF &pos) {
         int hit=pageAt(pos);
         if (!count || !penEnabled || hit<0) return;
-        drawing=true; drawingPage=hit; activePage=hit; dirty=true;
-        pages[hit].append(Stroke{color,{normalized(pos,hit)}}); viewport()->update();
+        drawing=true; drawingPage=hit; activePage=hit; gestureChanged=false; redoBeforeGesture=redoHistory[hit];
+        if (tool==Tool::Eraser) { eraseAt(pos); return; }
+        checkpoint(hit); gestureChanged=true; dirty=true;
+        QColor ink=color; if (tool==Tool::Highlighter) ink.setAlpha(90);
+        pages[hit].append(Stroke{ink,{normalized(pos,hit)},tool==Tool::Highlighter?qMin(0.04,penWidth*5):penWidth}); viewport()->update();
     }
     void moveStroke(const QPointF &pos) {
         if (!drawing || drawingPage<0) return;
-        pages[drawingPage].last().points.append(normalized(pos,drawingPage)); viewport()->update();
+        if (tool==Tool::Eraser) { eraseAt(pos); return; }
+        auto &points=pages[drawingPage].last().points;
+        const QPointF next=normalized(pos,drawingPage);
+        if (QLineF(points.last(),next).length()<0.00001) return;
+        const QRectF r=pageViewportRect(drawingPage);
+        auto map=[&r](const QPointF &p) { return r.topLeft()+QPointF(p.x()*r.width(),p.y()*r.height()); };
+        QRectF changed(map(next),QSizeF(1,1));
+        for (int i=qMax(0,static_cast<int>(points.size())-3);i<points.size();++i) changed=changed.united(QRectF(map(points[i]),QSizeF(1,1)));
+        points.append(next);
+        const int margin=qCeil(qMax(1.0,r.width()*pages[drawingPage].last().width))+4;
+        viewport()->update(changed.toAlignedRect().adjusted(-margin,-margin,margin,margin));
     }
     void endStroke() { if (drawing) { drawing=false; drawingPage=-1; save(); } }
+    void cancelTouchStroke() {
+        if (touchMode==TouchMode::Ink && drawing && drawingPage>=0) {
+            if (gestureChanged && !undoHistory[drawingPage].isEmpty()) pages[drawingPage]=undoHistory[drawingPage].takeLast();
+            if (gestureChanged) redoHistory[drawingPage]=redoBeforeGesture;
+            dirty=dirtyBeforeTouch;
+            drawing=false; drawingPage=-1; viewport()->update();
+        }
+    }
+    bool handleTouch(QTouchEvent *event) {
+        if (!count) { event->ignore(); return false; }
+        if (tabletActive) { event->accept(); return true; }
+        const auto points=event->points();
+        QList<QPointF> active;
+        for (const auto &point:points) if (point.state()!=QEventPoint::State::Released) active.append(point.position());
+        if (event->type()==QEvent::TouchCancel) {
+            cancelTouchStroke(); touchMode=TouchMode::Idle; event->accept(); return true;
+        }
+        if (event->type()==QEvent::TouchBegin && !active.isEmpty()) {
+            touchStart=touchLast=active.first(); touchTimer.start();
+            dirtyBeforeTouch=dirty;
+            if (penEnabled) { touchMode=TouchMode::Ink; beginStroke(touchStart); }
+            else touchMode=TouchMode::Pending;
+        }
+        if (active.size()>=2) {
+            const qreal distance=QLineF(active[0],active[1]).length();
+            if (touchMode!=TouchMode::Pinch) {
+                cancelTouchStroke(); touchMode=TouchMode::Pinch;
+                pinchDistance=qMax(1.0,distance); pinchZoom=zoom;
+            } else if (distance>0) setZoom(pinchZoom*distance/pinchDistance);
+        } else if (event->type()==QEvent::TouchUpdate && !active.isEmpty()) {
+            const QPointF pos=active.first();
+            if (touchMode==TouchMode::Pinch) touchMode=TouchMode::Suppressed;
+            else if (touchMode==TouchMode::Ink) moveStroke(pos);
+            else if (touchMode==TouchMode::Pending && mode==DisplayMode::Continuous && qAbs(pos.y()-touchStart.y())>12 && qAbs(pos.y()-touchStart.y())>qAbs(pos.x()-touchStart.x())) touchMode=TouchMode::Scroll;
+            if (touchMode==TouchMode::Scroll) verticalScrollBar()->setValue(verticalScrollBar()->value()-qRound(pos.y()-touchLast.y()));
+            touchLast=pos;
+        }
+        if (event->type()==QEvent::TouchEnd) {
+            const QPointF end=points.isEmpty()?touchLast:points.first().position();
+            if (touchMode==TouchMode::Ink) { moveStroke(end); endStroke(); }
+            else if (touchMode==TouchMode::Pending) {
+                const QPointF delta=end-touchStart;
+                if (qAbs(delta.x())>=50 && qAbs(delta.x())>qAbs(delta.y())) changePage(delta.x()<0?1:-1);
+                else if (qAbs(delta.x())<12 && qAbs(delta.y())<12 && touchTimer.elapsed()<500) {
+                    if (touchStart.y()<80 && onTopTap) onTopTap();
+                    else if (mode!=DisplayMode::Continuous) {
+                        const qreal edge=qMin(100.0,viewport()->width()*0.2);
+                        if (touchStart.x()<edge) changePage(-1);
+                        else if (touchStart.x()>viewport()->width()-edge) changePage(1);
+                    }
+                }
+            }
+            touchMode=TouchMode::Idle;
+        }
+        event->accept(); return true;
+    }
 protected:
+    void wheelEvent(QWheelEvent *event) override {
+        if (count && !drawing && (event->modifiers() & Qt::ControlModifier) && event->angleDelta().y()!=0) {
+            setZoom(zoom*(event->angleDelta().y()>0?1.2:1.0/1.2)); event->accept(); return;
+        }
+        QAbstractScrollArea::wheelEvent(event);
+    }
     void keyPressEvent(QKeyEvent *event) override {
         if (count && (event->modifiers()==Qt::NoModifier || event->modifiers()==Qt::ShiftModifier)) {
             switch (event->key()) {
@@ -168,8 +301,18 @@ protected:
         QAbstractScrollArea::keyPressEvent(event);
     }
     bool viewportEvent(QEvent *event) override {
+        if (event->type()==QEvent::TouchBegin || event->type()==QEvent::TouchUpdate || event->type()==QEvent::TouchEnd || event->type()==QEvent::TouchCancel)
+            return handleTouch(static_cast<QTouchEvent*>(event));
+        if (event->type()==QEvent::NativeGesture) {
+            auto *gesture=static_cast<QNativeGestureEvent*>(event);
+            if (count && !drawing && gesture->gestureType()==Qt::ZoomNativeGesture) {
+                setZoom(zoom*qMax(0.1,1.0+gesture->value())); event->accept(); return true;
+            }
+        }
         if (event->type()==QEvent::TabletPress || event->type()==QEvent::TabletMove || event->type()==QEvent::TabletRelease) {
+            if (event->type()==QEvent::TabletPress) { cancelTouchStroke(); touchMode=TouchMode::Suppressed; tabletActive=true; }
             tabletEvent(static_cast<QTabletEvent*>(event));
+            if (event->type()==QEvent::TabletRelease) tabletActive=false;
             return event->isAccepted();
         }
         return QAbstractScrollArea::viewportEvent(event);
@@ -186,7 +329,7 @@ protected:
             QFont title=p.font(); title.setPointSizeF(title.pointSizeF()+5); title.setBold(true); p.setFont(title);
             p.drawText(QRectF(0,center.y()+3,viewport()->width(),32),Qt::AlignCenter,tr("SuperSheets Music"));
             QFont detail=title; detail.setPointSizeF(qMax(9.0,title.pointSizeF()-5)); detail.setBold(false); p.setFont(detail); p.setPen(QColor("#b8b8b8"));
-            p.drawText(QRectF(0,center.y()+40,viewport()->width(),28),Qt::AlignCenter,tr("「開く」からPDFまたは画像を選択してください"));
+            p.drawText(QRectF(0,center.y()+40,viewport()->width(),28),Qt::AlignCenter,tr("「ライブラリ」から楽譜をインポートしてください"));
             return;
         }
         p.translate(-horizontalScrollBar()->value(), -verticalScrollBar()->value());
@@ -209,10 +352,9 @@ protected:
             }
             p.drawImage(rect,rendered.value(i));
             for (const auto &stroke : pages.value(i)) {
-                p.setPen(QPen(stroke.color, qMax(1.0, rect.width()*0.003), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                auto map = [&rect](const QPointF &pt) { return rect.topLeft() + QPointF(pt.x()*rect.width(), pt.y()*rect.height()); };
-                if (stroke.points.size()==1) p.drawPoint(map(stroke.points.first()));
-                for (int j=1;j<stroke.points.size();++j) p.drawLine(map(stroke.points[j-1]),map(stroke.points[j]));
+                p.setPen(QPen(stroke.color, qMax(1.0, rect.width()*stroke.width), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                if (stroke.points.size()==1) p.drawPoint(rect.topLeft()+QPointF(stroke.points.first().x()*rect.width(),stroke.points.first().y()*rect.height()));
+                else p.drawPath(inkPath(stroke.points,rect));
             }
         }
     }
@@ -223,21 +365,23 @@ protected:
         moveStroke(e->position());
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
-        if (e->button()==Qt::LeftButton) endStroke();
+        if (e->button()==Qt::LeftButton) { moveStroke(e->position()); endStroke(); }
     }
     void tabletEvent(QTabletEvent *e) override {
         if (!count || !penEnabled) { e->ignore(); return; }
         if (e->type()==QEvent::TabletPress) beginStroke(e->position());
         else if (e->type()==QEvent::TabletMove && drawing) moveStroke(e->position());
-        else if (e->type()==QEvent::TabletRelease && drawing) endStroke();
+        else if (e->type()==QEvent::TabletRelease && drawing) { moveStroke(e->position()); endStroke(); }
         else { e->ignore(); return; }
         e->accept();
     }
 public:
     std::function<void()> onPageChanged;
+    std::function<void()> onTopTap;
     explicit ScoreView(QWidget *parent=nullptr, const QString &root={}) : QAbstractScrollArea(parent), storageRoot(root) {
         setMinimumSize(200,200);
         setFocusPolicy(Qt::StrongFocus);
+        viewport()->setAttribute(Qt::WA_AcceptTouchEvents);
         viewport()->setMouseTracking(true);
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             if (rebuilding || mode!=DisplayMode::Continuous || pageRects.isEmpty()) return;
@@ -256,7 +400,7 @@ public:
         if (!hash.addData(&f)) return false;
         const QString id = QString::fromLatin1(hash.result().toHex());
         if (drawing) { drawing = false; save(); }
-        pdf.close(); original = {}; rendered.clear(); pageRects.clear(); pageSizes.clear(); count = 0; page = 0; activePage=0; pages.clear(); storage.clear(); viewport()->update();
+        pdf.close(); original = {}; rendered.clear(); pageRects.clear(); pageSizes.clear(); count = 0; page = 0; activePage=0; pages.clear(); undoHistory.clear(); redoHistory.clear(); storage.clear(); viewport()->update();
         if (QFileInfo(path).suffix().compare("pdf", Qt::CaseInsensitive)==0) {
             if (pdf.load(path) != QPdfDocument::Error::None || pdf.pageCount()==0) return false;
             count = pdf.pageCount();
@@ -282,6 +426,7 @@ public:
                 bool ok=false; int n=it.key().toInt(&ok); if (!ok || n<0 || n>=count || !it.value().isArray()) continue;
                 for (const auto &v:it.value().toArray()) {
                     auto o=v.toObject(); Stroke s{QColor(o.value("color").toString()),{}};
+                    s.width=qBound(0.0005,o.value("width").toDouble(0.003),0.04);
                     for (const auto &point:o.value("points").toArray()) { auto a=point.toArray(); if (a.size()==2) s.points.append(QPointF(a[0].toDouble(),a[1].toDouble())); }
                     if (!s.points.isEmpty()) pages[n].append(s);
                 }
@@ -314,9 +459,12 @@ public:
     }
     void setZoom(double value) { if (!save()) return; zoom=qBound(0.5,value,3.0); renderPage(); if (mode==DisplayMode::Continuous && count) verticalScrollBar()->setValue(qRound(pageRects.value(page).top())); }
     double zoomFactor() const { return zoom; }
-    void setPen(bool on) { if (!on && drawing) endStroke(); penEnabled=on; viewport()->setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor); }
+    void setTool(Tool value) { if (drawing) endStroke(); tool=value; penEnabled=value!=Tool::View; viewport()->setCursor(penEnabled ? Qt::CrossCursor : Qt::ArrowCursor); }
+    void setPen(bool on) { setTool(on?Tool::Pen:Tool::View); }
+    void setPenWidth(double value) { penWidth=qBound(0.001,value,0.02); }
     void chooseColor() { QColor c=QColorDialog::getColor(color,this); if (c.isValid()) color=c; }
-    void undo() { if (!pages[activePage].isEmpty()) { pages[activePage].removeLast(); dirty=true; save(); viewport()->update(); } }
+    void undo() { if (drawing) endStroke(); if (!undoHistory[activePage].isEmpty()) { redoHistory[activePage].append(pages[activePage]); pages[activePage]=undoHistory[activePage].takeLast(); dirty=true; save(); viewport()->update(); } }
+    void redo() { if (drawing) endStroke(); if (!redoHistory[activePage].isEmpty()) { undoHistory[activePage].append(pages[activePage]); pages[activePage]=redoHistory[activePage].takeLast(); dirty=true; save(); viewport()->update(); } }
     bool flush() { drawing=false; drawingPage=-1; return save(); }
 };
 
@@ -324,12 +472,14 @@ class MainWindow : public QMainWindow {
 public:
     ScoreView *view = nullptr;
     QAction *fullscreenAction = nullptr;
+    std::function<void(bool)> onFullscreenChanged;
 protected:
     void changeEvent(QEvent *event) override {
         QMainWindow::changeEvent(event);
         if (event->type()==QEvent::WindowStateChange && fullscreenAction) {
             const QSignalBlocker blocker(fullscreenAction);
             fullscreenAction->setChecked(isFullScreen());
+            if (onFullscreenChanged) onFullscreenChanged(isFullScreen());
         }
     }
     void closeEvent(QCloseEvent *event) override {
@@ -337,6 +487,31 @@ protected:
         QMainWindow::closeEvent(event);
     }
 };
+
+static QString importScore(const QString &source, const QString &root, QString *error) {
+    QFile input(source);
+    if (!input.open(QIODevice::ReadOnly)) { *error=QObject::tr("ファイルを読み込めません"); return {}; }
+    const QString suffix=QFileInfo(source).suffix().toLower();
+    if (suffix=="pdf") {
+        QPdfDocument document; if (document.load(source)!=QPdfDocument::Error::None || document.pageCount()==0) { *error=QObject::tr("PDFを読み込めません"); return {}; }
+    } else {
+        QImageReader reader(source); if (!reader.canRead()) { *error=QObject::tr("画像を読み込めません"); return {}; }
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&input) || !input.seek(0)) { *error=QObject::tr("ファイルを読み込めません"); return {}; }
+    const QString directory=root+"/library";
+    if (!QDir().mkpath(directory)) { *error=QObject::tr("ライブラリを作成できません"); return {}; }
+    const QString target=directory+"/"+QString::fromLatin1(hash.result().toHex())+"-"+QFileInfo(source).fileName();
+    if (QFile::exists(target)) return target;
+    QSaveFile output(target);
+    if (!output.open(QIODevice::WriteOnly)) { *error=QObject::tr("ライブラリに保存できません"); return {}; }
+    while (!input.atEnd()) {
+        const QByteArray data=input.read(1024*1024);
+        if (data.isEmpty() || output.write(data)!=data.size()) { *error=QObject::tr("ファイルをコピーできません"); return {}; }
+    }
+    if (!output.commit()) { *error=QObject::tr("ライブラリに保存できません"); return {}; }
+    return target;
+}
 
 static bool isNewerRelease(const QByteArray &body, const QString &current) {
     QJsonParseError error;
@@ -368,12 +543,18 @@ int main(int argc, char **argv) {
     auto *editMenu=window.menuBar()->addMenu(QObject::tr("書き込み"));
     auto *helpMenu=window.menuBar()->addMenu(QObject::tr("ヘルプ"));
     auto makeAction=[&window](const QString &text, QStyle::StandardPixmap icon) { return new QAction(window.style()->standardIcon(icon),text,&window); };
-    auto *open=makeAction(QObject::tr("開く"),QStyle::SP_DialogOpenButton); open->setShortcut(QKeySequence::Open);
+    auto *open=makeAction(QObject::tr("ライブラリ"),QStyle::SP_DialogOpenButton); open->setShortcut(QKeySequence::Open);
     auto *prev=makeAction(QObject::tr("前"),QStyle::SP_ArrowBack); prev->setToolTip(QObject::tr("前のページ（← / ↑ / PageUp）"));
     auto *next=makeAction(QObject::tr("次"),QStyle::SP_ArrowForward); next->setToolTip(QObject::tr("次のページ（→ / ↓ / PageDown / Space）"));
     auto *pen=new QAction(QObject::tr("ペン"),&window); pen->setCheckable(true);
+    auto *reading=new QAction(QObject::tr("閲覧"),&window); reading->setCheckable(true); reading->setChecked(true);
+    auto *highlighter=new QAction(QObject::tr("マーカー"),&window); highlighter->setCheckable(true);
+    auto *eraser=new QAction(QObject::tr("消しゴム"),&window); eraser->setCheckable(true);
+    auto *tools=new QActionGroup(&window); tools->setExclusive(true);
+    for (auto *action : {reading,pen,highlighter,eraser}) tools->addAction(action);
     auto *color=new QAction(QObject::tr("ペンの色"),&window);
     auto *undo=new QAction(QObject::tr("書き込みを取り消す"),&window); undo->setShortcut(QKeySequence::Undo);
+    auto *redo=new QAction(QObject::tr("やり直す"),&window); redo->setShortcuts(QKeySequence::Redo);
     auto *updates=new QAction(QObject::tr("更新を確認"),&window);
     auto *pageNumber=new QSpinBox(&window); pageNumber->setRange(0,0); pageNumber->setPrefix(QObject::tr("ページ "));
     pageNumber->setAccessibleName(QObject::tr("表示ページ"));
@@ -392,8 +573,10 @@ int main(int argc, char **argv) {
     addMode(QObject::tr("1ページ"),ScoreView::DisplayMode::Single,true);
     addMode(QObject::tr("見開き"),ScoreView::DisplayMode::TwoPages,false);
     addMode(QObject::tr("縦スクロール"),ScoreView::DisplayMode::Continuous,false);
-    toolbar->addSeparator(); toolbar->addAction(pen); toolbar->addAction(color); toolbar->addAction(undo);
-    editMenu->addAction(pen); editMenu->addAction(color); editMenu->addAction(undo);
+    toolbar->addSeparator();
+    for (auto *action : {reading,pen,highlighter,eraser,color,undo,redo}) { toolbar->addAction(action); editMenu->addAction(action); }
+    auto *width=new QDoubleSpinBox(&window); width->setRange(0.1,2.0); width->setSingleStep(0.1); width->setDecimals(1); width->setValue(0.3); width->setSuffix(" %"); width->setToolTip(QObject::tr("ページ幅に対するペンの太さ")); width->setAccessibleName(QObject::tr("ペンの太さ")); toolbar->addWidget(width);
+    QObject::connect(width,qOverload<double>(&QDoubleSpinBox::valueChanged),view,[view](double value) { view->setPenWidth(value/100.0); });
     viewMenu->addSeparator();
     auto *zoomIn=viewMenu->addAction(QObject::tr("拡大")); zoomIn->setShortcut(QKeySequence::ZoomIn);
     auto *zoomOut=viewMenu->addAction(QObject::tr("縮小")); zoomOut->setShortcut(QKeySequence::ZoomOut);
@@ -412,17 +595,48 @@ int main(int argc, char **argv) {
     });
     auto refresh=[=,&window] { pageNumber->blockSignals(true); pageNumber->setRange(view->pageCount()?1:0,view->pageCount()); pageNumber->setValue(view->currentPage()); pageNumber->blockSignals(false); pageTotal->setText(" / "+QString::number(view->pageCount())); prev->setEnabled(view->currentPage()>1); next->setEnabled(view->currentPage()+(view->displayMode()==ScoreView::DisplayMode::TwoPages ? 1 : 0)<view->pageCount()); window.statusBar()->showMessage(view->pageCount() ? QObject::tr("ページ %1 / %2").arg(view->currentPage()).arg(view->pageCount()) : QObject::tr("PDFまたは画像を開いてください")); };
     view->onPageChanged=refresh; refresh();
-    QObject::connect(open,&QAction::triggered,[=, &window] { QString path=QFileDialog::getOpenFileName(&window,QObject::tr("楽譜を開く"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)"); if (!path.isEmpty()) { if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした")); else { window.setWindowTitle(QFileInfo(path).fileName()+" — SuperSheets Music Native"); view->setFocus(); } } refresh(); });
+    QObject::connect(open,&QAction::triggered,[=, &window] {
+        const QString root=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDialog dialog(&window); dialog.setWindowTitle(QObject::tr("楽譜ライブラリ")); dialog.resize(520,420);
+        auto *layout=new QVBoxLayout(&dialog); auto *list=new QListWidget(&dialog); layout->addWidget(list);
+        auto *buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel,&dialog);
+        auto *import=buttons->addButton(QObject::tr("インポート…"),QDialogButtonBox::ActionRole); layout->addWidget(buttons);
+        auto populate=[&] { list->clear(); QDir dir(root+"/library"); for (const auto &name:dir.entryList(QDir::Files,QDir::Name)) { if (name.size()<66 || name[64]!='-') continue; auto *item=new QListWidgetItem(name.mid(65),list); item->setData(Qt::UserRole,dir.filePath(name)); } };
+        populate();
+        QObject::connect(import,&QPushButton::clicked,&dialog,[&] {
+            const QString source=QFileDialog::getOpenFileName(&dialog,QObject::tr("楽譜をインポート"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)");
+            if (source.isEmpty()) return;
+            QString error; const QString path=importScore(source,root,&error);
+            if (path.isEmpty()) { QMessageBox::warning(&dialog,QObject::tr("インポートできません"),error); return; }
+            populate(); for (int i=0;i<list->count();++i) if (list->item(i)->data(Qt::UserRole).toString()==path) list->setCurrentRow(i);
+        });
+        QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        QObject::connect(list,&QListWidget::itemDoubleClicked,&dialog,[&](QListWidgetItem *) { dialog.accept(); });
+        if (dialog.exec()==QDialog::Accepted && list->currentItem()) {
+            const QString path=list->currentItem()->data(Qt::UserRole).toString();
+            if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした"));
+            else { window.setWindowTitle(list->currentItem()->text()+" — SuperSheets Music Native"); view->setFocus(); }
+        } refresh();
+    });
     QObject::connect(prev,&QAction::triggered,[=] { view->changePage(-1); });
     QObject::connect(next,&QAction::triggered,[=] { view->changePage(1); });
     QObject::connect(pageNumber,qOverload<int>(&QSpinBox::valueChanged),view,[view](int n) { if (n>0) view->goToPage(n-1); });
-    QObject::connect(pen,&QAction::toggled,view,&ScoreView::setPen);
+    QObject::connect(reading,&QAction::triggered,view,[view] { view->setTool(ScoreView::Tool::View); });
+    QObject::connect(pen,&QAction::triggered,view,[view] { view->setTool(ScoreView::Tool::Pen); });
+    QObject::connect(highlighter,&QAction::triggered,view,[view] { view->setTool(ScoreView::Tool::Highlighter); });
+    QObject::connect(eraser,&QAction::triggered,view,[view] { view->setTool(ScoreView::Tool::Eraser); });
     QObject::connect(color,&QAction::triggered,view,&ScoreView::chooseColor);
     QObject::connect(undo,&QAction::triggered,view,&ScoreView::undo);
+    QObject::connect(redo,&QAction::triggered,view,&ScoreView::redo);
     QObject::connect(zoomIn,&QAction::triggered,view,[view] { view->setZoom(view->zoomFactor()*1.2); });
     QObject::connect(zoomOut,&QAction::triggered,view,[view] { view->setZoom(view->zoomFactor()/1.2); });
     QObject::connect(fit,&QAction::triggered,view,[view] { view->setZoom(1.0); });
     QObject::connect(full,&QAction::toggled,&window,[&window](bool enabled) { window.setWindowState(enabled ? window.windowState() | Qt::WindowFullScreen : window.windowState() & ~Qt::WindowFullScreen); });
+    auto *escape=new QShortcut(QKeySequence(Qt::Key_Escape),&window); escape->setEnabled(false);
+    QObject::connect(escape,&QShortcut::activated,&window,[&window] { window.showNormal(); });
+    window.onFullscreenChanged=[=,&window](bool enabled) { toolbar->setVisible(!enabled); window.statusBar()->setVisible(!enabled); escape->setEnabled(enabled); };
+    view->onTopTap=[=,&window] { if (window.isFullScreen()) toolbar->setVisible(!toolbar->isVisible()); };
     auto *network = new QNetworkAccessManager(&window);
     QObject::connect(updates,&QAction::triggered,&window,[network,updates,&window] {
         updates->setEnabled(false);

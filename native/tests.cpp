@@ -11,8 +11,21 @@ private slots:
     void imageInkPersists();
     void pdfPages();
     void spreadNavigation();
+    void smoothInk();
+    void importAndTools();
+    void touchNavigation();
     void versions();
 };
+
+void NativeTests::smoothInk() {
+    const QVector<QPointF> points{{0,0},{0.5,0},{1,1}};
+    const QPainterPath path=inkPath(points,QRectF(0,0,100,100));
+    QVERIFY(path.elementCount()>3);
+    QCOMPARE(path.currentPosition(),QPointF(100,100));
+    bool hasCurve=false;
+    for (int i=0;i<path.elementCount();++i) if (path.elementAt(i).isCurveTo()) hasCurve=true;
+    QVERIFY(hasCurve);
+}
 
 void NativeTests::imageInkPersists() {
     QTemporaryDir dir;
@@ -33,10 +46,42 @@ void NativeTests::imageInkPersists() {
     QJsonDocument json = QJsonDocument::fromJson(annotations.readAll());
     QVERIFY(json.object().value("0").toArray().size() >= 1);
     annotations.close();
-    ScoreView reloaded(nullptr, dir.path()); reloaded.resize(400,400); QVERIFY(reloaded.open(path));
-    reloaded.undo();
+    view.undo();
     QVERIFY(annotations.open(QIODevice::ReadOnly));
     QCOMPARE(QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray().size(), 0);
+    annotations.close(); view.redo();
+    ScoreView reloaded(nullptr, dir.path()); reloaded.resize(400,400); QVERIFY(reloaded.open(path));
+    QVERIFY(annotations.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray().size(), 1);
+}
+
+void NativeTests::importAndTools() {
+    QTemporaryDir dir; QVERIFY(dir.isValid()); const QString source=dir.filePath("score.png");
+    QImage image(200,200,QImage::Format_RGB32); image.fill(Qt::white); QVERIFY(image.save(source));
+    QString error; const QString imported=importScore(source,dir.path(),&error); QVERIFY2(!imported.isEmpty(),qPrintable(error));
+    QCOMPARE(importScore(source,dir.path(),&error),imported);
+    ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(imported));
+    view.setTool(ScoreView::Tool::Highlighter);
+    QTest::mouseClick(view.viewport(),Qt::LeftButton,Qt::NoModifier,QPoint(200,200));
+    QFile f(source); QVERIFY(f.open(QIODevice::ReadOnly)); QCryptographicHash hash(QCryptographicHash::Sha256); QVERIFY(hash.addData(&f));
+    QFile saved(dir.filePath("annotations/"+QString::fromLatin1(hash.result().toHex())+".json"));
+    auto read=[&] { saved.open(QIODevice::ReadOnly); auto array=QJsonDocument::fromJson(saved.readAll()).object().value("0").toArray(); saved.close(); return array; };
+    QCOMPARE(read().size(),1); QCOMPARE(QColor(read()[0].toObject()["color"].toString()).alpha(),90);
+    view.setTool(ScoreView::Tool::Eraser); QTest::mouseClick(view.viewport(),Qt::LeftButton,Qt::NoModifier,QPoint(200,200));
+    QCOMPARE(read().size(),0); view.undo(); QCOMPARE(read().size(),1); view.redo(); QCOMPARE(read().size(),0);
+}
+
+void NativeTests::touchNavigation() {
+    QTemporaryDir dir; const QString path=dir.filePath("pages.pdf");
+    { QPdfWriter writer(path); QPainter painter(&writer); painter.drawText(100,100,"1"); QVERIFY(writer.newPage()); painter.drawText(100,100,"2"); }
+    ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(path));
+    auto *device=QTest::createTouchDevice();
+    QTest::touchEvent(view.viewport(),device).press(0,QPoint(390,200),view.viewport());
+    QTest::touchEvent(view.viewport(),device).release(0,QPoint(390,200),view.viewport());
+    QCOMPARE(view.currentPage(),2);
+    QTest::touchEvent(view.viewport(),device).press(0,QPoint(10,200),view.viewport());
+    QTest::touchEvent(view.viewport(),device).release(0,QPoint(10,200),view.viewport());
+    QCOMPARE(view.currentPage(),1);
 }
 
 void NativeTests::spreadNavigation() {
