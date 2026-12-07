@@ -15,7 +15,7 @@ class PeerSync : public QObject {
     struct Dispatch;
     std::shared_ptr<Session> session;
     std::shared_ptr<Dispatch> dispatch;
-    QTimer timeout, heartbeat, sendTimer;
+    QTimer timeout, heartbeat, sendTimer, transferTimeout;
     std::unique_ptr<QTemporaryFile> incoming;
     QFile outgoing;
     QString incomingName, incomingType;

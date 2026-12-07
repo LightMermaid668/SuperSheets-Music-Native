@@ -73,6 +73,8 @@ PeerSync::PeerSync(QObject *parent) : QObject(parent),dispatch(std::make_shared<
         try { s->socket->send(std::string("{\"type\":\"HEARTBEAT\"}")); } catch (const std::exception &) { fail(tr("接続を維持できませんでした。")); }
     });
     sendTimer.setInterval(10); connect(&sendTimer,&QTimer::timeout,this,&PeerSync::sendNextChunk);
+    transferTimeout.setSingleShot(true);
+    connect(&transferTimeout,&QTimer::timeout,this,[this] { fail(tr("楽譜の転送がタイムアウトしました。")); });
 }
 
 PeerSync::~PeerSync() {
@@ -169,7 +171,7 @@ bool PeerSync::connectTo(const QString &input, QString *error, const QUrl &signa
 }
 
 void PeerSync::disconnectPeer() {
-    timeout.stop(); heartbeat.stop(); sendTimer.stop(); outgoing.close(); incoming.reset(); receiving=false;
+    timeout.stop(); heartbeat.stop(); sendTimer.stop(); transferTimeout.stop(); outgoing.close(); incoming.reset(); receiving=false;
     const bool wasOnline=online; online=false; auto old=std::move(session);
     if (old) {
         old->active=false;
@@ -205,20 +207,20 @@ bool PeerSync::sendFile(const QString &path,const QString &name,const QString &m
     if (outgoingSize<=0 || outgoingSize>MaxFileBytes || !sendMessage({{"type","file-start"},{"fileName",safeName(name)},{"fileType",mime},{"totalSize",outgoingSize}})) {
         outgoing.close(); *error=tr("楽譜を送信できません。サイズは128 MB以下にしてください。"); return false;
     }
-    sendTimer.start(); emit progress(tr("楽譜を送信しています…")); return true;
+    transferTimeout.start(60000); sendTimer.start(); emit progress(tr("楽譜を送信しています…")); return true;
 }
 
 void PeerSync::sendNextChunk() {
     auto s=session; if (!s || !online || !outgoing.isOpen()) { sendTimer.stop(); outgoing.close(); return; }
     if (s->channel->bufferedAmount()>512*1024) return;
     if (outgoingSent==outgoingSize) {
-        sendTimer.stop(); const QString path=outgoing.fileName(); outgoing.close(); if (!sendMessage({{"type","file-end"}})) { fail(tr("楽譜を送信できませんでした。")); return; }
+        sendTimer.stop(); transferTimeout.stop(); const QString path=outgoing.fileName(); outgoing.close(); if (!sendMessage({{"type","file-end"}})) { fail(tr("楽譜を送信できませんでした。")); return; }
         emit fileSent(path);
         emit progress(tr("楽譜を送信しました。")); return;
     }
     const QByteArray chunk=outgoing.read(qMin<qint64>(FileChunkBytes,outgoingSize-outgoingSent));
     if (chunk.isEmpty() || !sendMessage({{"type","file-chunk"},{"chunk",chunk}})) { fail(tr("楽譜を送信できませんでした。")); return; }
-    outgoingSent+=chunk.size(); emit progress(tr("楽譜を送信中 %1%").arg(outgoingSent*100/outgoingSize));
+    outgoingSent+=chunk.size(); transferTimeout.start(60000); emit progress(tr("楽譜を送信中 %1%").arg(outgoingSent*100/outgoingSize));
 }
 
 void PeerSync::handleMessage(const QVariantMap &message) {
@@ -229,21 +231,21 @@ void PeerSync::handleMessage(const QVariantMap &message) {
         return;
     }
     if (type=="file-start") {
-        if (outgoing.isOpen()) { fail(tr("楽譜の同時転送はできません。再接続してからお試しください。")); return; }
+        if (outgoing.isOpen() || receiving) { fail(tr("楽譜の同時転送はできません。再接続してからお試しください。")); return; }
         bool ok=false; const qint64 size=message.value("totalSize").toLongLong(&ok); const QString mime=message.value("fileType").toString(), name=safeName(message.value("fileName").toString()), suffix=suffixFor(mime);
         if (!ok || size<=0 || size>MaxFileBytes || name.isEmpty() || suffix.isEmpty()) { fail(tr("受信した楽譜の形式またはサイズが不正です。")); return; }
         incoming=std::make_unique<QTemporaryFile>(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath("supersheets-XXXXXX"+suffix));
         if (!incoming->open()) { incoming.reset(); fail(tr("受信ファイルを一時保存できません。")); return; }
-        incomingName=name; incomingType=mime; incomingSize=size; incomingReceived=0; receiving=true; emit progress(tr("楽譜を受信しています…")); return;
+        incomingName=name; incomingType=mime; incomingSize=size; incomingReceived=0; receiving=true; transferTimeout.start(60000); emit progress(tr("楽譜を受信しています…")); return;
     }
     if (type=="file-chunk" && receiving) {
         const QVariant item=message.value("chunk"); const QByteArray bytes=item.toByteArray();
         if (item.metaType().id()!=QMetaType::QByteArray || bytes.isEmpty() || bytes.size()>FileChunkBytes || bytes.size()>incomingSize-incomingReceived || incoming->write(bytes)!=bytes.size()) { fail(tr("楽譜の受信に失敗しました。")); return; }
-        incomingReceived+=bytes.size(); emit progress(tr("楽譜を受信中 %1%").arg(incomingReceived*100/incomingSize)); return;
+        incomingReceived+=bytes.size(); transferTimeout.start(60000); emit progress(tr("楽譜を受信中 %1%").arg(incomingReceived*100/incomingSize)); return;
     }
     if (type=="file-end" && receiving) {
         if (incomingReceived!=incomingSize || !incoming->flush()) { fail(tr("楽譜を最後まで受信できませんでした。")); return; }
-        incoming->close(); receiving=false; const QString path=incoming->fileName();
+        transferTimeout.stop(); incoming->close(); receiving=false; const QString path=incoming->fileName();
         emit fileReceived(path,incomingName,incomingType); incoming.reset(); emit progress(tr("楽譜を受信しました。"));
     }
     if (type=="file") {
