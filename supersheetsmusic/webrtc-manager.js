@@ -186,9 +186,10 @@ class WebRTCManager {
             fileType: ''
         };
         const maxFileBytes = 128 * 1024 * 1024;
-        const bytesOf = (value) => {
-            if (value instanceof ArrayBuffer) return new Uint8Array(value);
-            if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        const bytesOf = (value, limit = maxFileBytes) => {
+            if (value instanceof ArrayBuffer && value.byteLength <= limit) return new Uint8Array(value);
+            if (ArrayBuffer.isView(value) && value.byteLength <= limit) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            if (Array.isArray(value) && value.length <= limit && value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) return Uint8Array.from(value);
             return null;
         };
         const abortTransfer = () => {
@@ -222,7 +223,7 @@ class WebRTCManager {
                 }
             } else if (data.type === 'file-chunk') {
                 if (fileReceiveState.isReceiving) {
-                    const chunk = bytesOf(data.chunk);
+                    const chunk = bytesOf(data.chunk, 64 * 1024);
                     if (!chunk || chunk.byteLength === 0 || chunk.byteLength > 64 * 1024 || chunk.byteLength > fileReceiveState.totalSize - fileReceiveState.receivedSize) {
                         abortTransfer();
                         return;

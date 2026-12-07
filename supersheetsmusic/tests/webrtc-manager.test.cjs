@@ -42,6 +42,11 @@ test('does not deliver truncated, oversized or invalid transfers', () => {
     r.send({ type: 'file-start', fileName: 'x.pdf', fileType: 'application/pdf', totalSize: 128 * 1024 * 1024 + 1 });
     assert.equal(r.files.length, 0);
     assert.ok(r.progress.some(item => item.error));
+    const largeChunk = receiver();
+    largeChunk.send({ type: 'file-start', fileName: 'x.pdf', fileType: 'application/pdf', totalSize: 70000 });
+    largeChunk.send({ type: 'file-chunk', chunk: new Uint8Array(65537).buffer });
+    assert.equal(largeChunk.files.length, 0);
+    assert.ok(largeChunk.progress.some(item => item.error));
 });
 
 test('legacy single-message ArrayBuffer is converted to bytes', () => {
@@ -49,4 +54,8 @@ test('legacy single-message ArrayBuffer is converted to bytes', () => {
     r.send({ type: 'file', fileName: 'x.pdf', fileType: 'application/pdf', data: Uint8Array.from([4, 5]).buffer });
     assert.deepEqual([...r.files[0].data], [4, 5]);
     assert.equal(r.progress.at(-1).received, 2);
+    r.send({ type: 'file', fileName: 'old.pdf', fileType: 'application/pdf', data: [7, 8] });
+    assert.deepEqual([...r.files[1].data], [7, 8]);
+    r.send({ type: 'file', fileName: 'bad.pdf', fileType: 'application/pdf', data: [300] });
+    assert.equal(r.files.length, 2);
 });
