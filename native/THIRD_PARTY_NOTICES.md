@@ -9,3 +9,5 @@ Qt source and third-party notices for the corresponding version:
 - https://www.qt.io/licensing/open-source-lgpl-obligations
 
 The application uses shared Qt libraries. Compatible modified Qt libraries may be substituted. Build instructions for the application are in README.md and its source is at https://github.com/LightMermaid668/SuperSheets-Music-Native . The binaries are not code-signed or notarized.
+
+The Windows distribution also includes Microsoft Visual C++ Redistributable runtime libraries, copyright Microsoft Corporation, redistributed from the Visual Studio installation used to build the application.

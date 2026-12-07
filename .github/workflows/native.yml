@@ -81,6 +81,20 @@ jobs:
           Copy-Item build/Release/SuperSheetsNative.exe package/windows/
           windeployqt --release --no-translations package/windows/SuperSheetsNative.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # GitHub runners have the runtime installed globally, which masks missing DLLs.
+          # Deploy the official x64 Visual C++ redistributable DLLs beside the app.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsRoot) { throw 'Visual Studio 2022 C++ tools not found' }
+          $redist = Get-ChildItem (Join-Path $vsRoot 'VC\Redist\MSVC') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $redist) { throw 'Visual C++ redistributable not found' }
+          $crtDir = Join-Path $redist.FullName 'x64\Microsoft.VC143.CRT'
+          if (-not (Test-Path $crtDir -PathType Container)) { throw 'x64 VC143 CRT directory not found' }
+          Copy-Item (Join-Path $crtDir '*.dll') package/windows/
+          $requiredRuntime = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+          foreach ($dll in $requiredRuntime) {
+            if (-not (Test-Path (Join-Path 'package/windows' $dll) -PathType Leaf)) { throw "Required runtime missing: $dll" }
+          }
           Remove-Item Env:QT_PLUGIN_PATH,Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           & package/windows/SuperSheetsNative.exe --smoke-test
@@ -97,6 +111,11 @@ jobs:
           $testDir = Join-Path $env:RUNNER_TEMP 'SuperSheetsInstallTest'
           $installer = Start-Process -FilePath (Resolve-Path SuperSheets-Windows-x64-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$testDir" -Wait -PassThru
           if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
+          foreach ($dll in $requiredRuntime) {
+            $installed = Join-Path $testDir $dll
+            if (-not (Test-Path $installed -PathType Leaf)) { throw "Installed runtime missing: $dll" }
+            if ((Get-FileHash $installed -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $crtDir $dll) -Algorithm SHA256).Hash) { throw "Installed runtime differs from Visual Studio redistributable: $dll" }
+          }
           & "$testDir\SuperSheetsNative.exe" --smoke-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $uninstaller = Start-Process -FilePath "$testDir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
