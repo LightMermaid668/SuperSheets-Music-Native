@@ -26,5 +26,5 @@ int main(int argc,char **argv) {
     });
     QString error;
     if (!peer.connectTo("testhost",&error,QUrl("ws://127.0.0.1:3967/"))) { std::cerr<<error.toStdString()<<std::endl; return 1; }
-    QTimer::singleShot(20000,&app,&QCoreApplication::quit); app.exec(); peer.disconnectPeer(); return result;
+    QTimer::singleShot(20000,&app,&QCoreApplication::quit); app.exec(); return result;
 }

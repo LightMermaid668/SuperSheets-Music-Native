@@ -76,6 +76,7 @@ PeerSync::PeerSync(QObject *parent) : QObject(parent),dispatch(std::make_shared<
 }
 
 PeerSync::~PeerSync() {
+    blockSignals(true);
     { QMutexLocker lock(&dispatch->mutex); dispatch->owner=nullptr; }
     disconnectPeer();
 }
