@@ -3,6 +3,7 @@
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDesktopServices>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -15,6 +16,9 @@
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPushButton>
@@ -22,6 +26,7 @@
 #include <QStandardPaths>
 #include <QTabletEvent>
 #include <QTimer>
+#include <QVersionNumber>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -172,6 +177,18 @@ protected:
     }
 };
 
+static bool isNewerRelease(const QByteArray &body, const QString &current) {
+    QJsonParseError error;
+    auto document = QJsonDocument::fromJson(body, &error);
+    if (error.error != QJsonParseError::NoError || !document.isObject()) return false;
+    QString tag = document.object().value("tag_name").toString();
+    if (tag.startsWith('v')) tag.remove(0, 1);
+    qsizetype parsed = 0;
+    QVersionNumber remote = QVersionNumber::fromString(tag, &parsed);
+    return !remote.isNull() && parsed == tag.size() && remote.segmentCount() == 3
+        && QVersionNumber::compare(remote, QVersionNumber::fromString(current)) > 0;
+}
+
 #ifndef SUPERSHEETS_TEST
 int main(int argc, char **argv) {
     QApplication app(argc,argv); app.setApplicationName("SuperSheetsNative");
@@ -180,7 +197,8 @@ int main(int argc, char **argv) {
     auto *open=new QPushButton(QObject::tr("開く")); auto *prev=new QPushButton(QObject::tr("前")); auto *next=new QPushButton(QObject::tr("次"));
     auto *label=new QLabel("0 / 0"); auto *pen=new QPushButton(QObject::tr("ペン")); pen->setCheckable(true);
     auto *color=new QPushButton(QObject::tr("色")); auto *undo=new QPushButton(QObject::tr("元に戻す"));
-    for (QWidget *w : QList<QWidget*>{open,prev,next,label,pen,color,undo}) bar->addWidget(w);
+    auto *updates=new QPushButton(QObject::tr("更新を確認"));
+    for (QWidget *w : QList<QWidget*>{open,prev,next,label,pen,color,undo,updates}) bar->addWidget(w);
     auto *view=new ScoreView; window.view=view; layout->addLayout(bar); layout->addWidget(view,1); window.setCentralWidget(central);
     auto refresh=[=] { label->setText(QString::number(view->currentPage())+" / "+QString::number(view->pageCount())); };
     QObject::connect(open,&QPushButton::clicked,[=, &window] { QString path=QFileDialog::getOpenFileName(&window,QObject::tr("楽譜を開く"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)"); if (!path.isEmpty() && !view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした")); refresh(); });
@@ -189,6 +207,29 @@ int main(int argc, char **argv) {
     QObject::connect(pen,&QPushButton::toggled,view,&ScoreView::setPen);
     QObject::connect(color,&QPushButton::clicked,view,&ScoreView::chooseColor);
     QObject::connect(undo,&QPushButton::clicked,view,&ScoreView::undo);
+    auto *network = new QNetworkAccessManager(&window);
+    QObject::connect(updates,&QPushButton::clicked,&window,[network,updates,&window] {
+        updates->setEnabled(false);
+        QNetworkRequest request(QUrl("https://api.github.com/repos/LightMermaid668/SuperSheets-Music-Native/releases/latest"));
+        request.setRawHeader("User-Agent", "SuperSheetsNative/" SUPERSHEETS_VERSION);
+        request.setRawHeader("Accept", "application/vnd.github+json");
+        request.setTransferTimeout(10000);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        auto *reply=network->get(request);
+        QObject::connect(reply,&QNetworkReply::finished,&window,[reply,updates,&window] {
+            updates->setEnabled(true);
+            const auto status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (reply->error()!=QNetworkReply::NoError || status!=200 || reply->bytesAvailable()>1024*1024) {
+                QMessageBox::warning(&window,QObject::tr("更新の確認"),QObject::tr("GitHubのリリースを確認できませんでした。通信状態をご確認ください。"));
+            } else if (isNewerRelease(reply->readAll(), QStringLiteral(SUPERSHEETS_VERSION))) {
+                if (QMessageBox::question(&window,QObject::tr("更新があります"),QObject::tr("新しいバージョンがあります。GitHubのダウンロードページを開きますか？")) == QMessageBox::Yes)
+                    QDesktopServices::openUrl(QUrl("https://github.com/LightMermaid668/SuperSheets-Music-Native/releases/latest"));
+            } else {
+                QMessageBox::information(&window,QObject::tr("更新の確認"),QObject::tr("新しい正式版はありません。"));
+            }
+            reply->deleteLater();
+        });
+    });
     window.resize(1000,800); window.show();
     // The deployed application must be able to create a window and enter the event loop.
     if (app.arguments().contains("--smoke-test")) QTimer::singleShot(250, &app, &QApplication::quit);

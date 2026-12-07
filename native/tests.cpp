@@ -10,6 +10,7 @@ class NativeTests : public QObject {
 private slots:
     void imageInkPersists();
     void pdfPages();
+    void versions();
 };
 
 void NativeTests::imageInkPersists() {
@@ -35,6 +36,13 @@ void NativeTests::imageInkPersists() {
     reloaded.undo();
     QVERIFY(annotations.open(QIODevice::ReadOnly));
     QCOMPARE(QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray().size(), 0);
+}
+
+void NativeTests::versions() {
+    QVERIFY(isNewerRelease(R"({"tag_name":"v0.2.0"})", "0.1.0"));
+    QVERIFY(!isNewerRelease(R"({"tag_name":"v0.1.0"})", "0.1.0"));
+    QVERIFY(!isNewerRelease(R"({"tag_name":"v0.2.0-rc1"})", "0.1.0"));
+    QVERIFY(!isNewerRelease("invalid json", "0.1.0"));
 }
 
 void NativeTests::pdfPages() {

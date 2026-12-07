@@ -63,20 +63,69 @@ jobs:
           & package/windows/SuperSheetsNative.exe --smoke-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item native/README.md package/windows/README.md
-          Compress-Archive -Path package/windows/* -DestinationPath SuperSheets-Windows-x64.zip
+          Copy-Item native/THIRD_PARTY_NOTICES.md package/windows/THIRD_PARTY_NOTICES.md
+          Copy-Item native/licenses package/windows/licenses -Recurse
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $project = Get-Content native/CMakeLists.txt -Raw
+          if ($project -notmatch 'project\(SuperSheetsNative VERSION ([0-9]+\.[0-9]+\.[0-9]+)') { throw 'App version not found' }
+          $version = $Matches[1]
+          & $compiler "/DMyAppVersion=$version" "/DSourceDir=$((Resolve-Path package/windows).Path)" "/DOutputDir=$((Get-Location).Path)" native/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testDir = Join-Path $env:RUNNER_TEMP 'SuperSheetsInstallTest'
+          $installer = Start-Process -FilePath (Resolve-Path SuperSheets-Windows-x64-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$testDir" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
+          & "$testDir\SuperSheetsNative.exe" --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $uninstaller = Start-Process -FilePath "$testDir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($uninstaller.ExitCode -ne 0) { exit $uninstaller.ExitCode }
       - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           macdeployqt build/SuperSheetsNative.app
+          lipo -archs build/SuperSheetsNative.app/Contents/MacOS/SuperSheetsNative | grep -qw arm64
           env -u QT_PLUGIN_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH build/SuperSheetsNative.app/Contents/MacOS/SuperSheetsNative --smoke-test
           mkdir -p package/macos
           cp -R build/SuperSheetsNative.app package/macos/
           cp native/README.md package/macos/README.md
-          ditto -c -k --sequesterRsrc --keepParent package/macos SuperSheets-macOS-arm64.zip
+          cp native/THIRD_PARTY_NOTICES.md package/macos/THIRD_PARTY_NOTICES.md
+          cp -R native/licenses package/macos/licenses
+          ln -s /Applications package/macos/Applications
+          hdiutil create -volname 'SuperSheets Music' -srcfolder package/macos -format UDZO SuperSheets-macOS-arm64.dmg
+          mkdir -p "$RUNNER_TEMP/supersheets-mount"
+          hdiutil attach SuperSheets-macOS-arm64.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/supersheets-mount"
+          trap 'hdiutil detach "$RUNNER_TEMP/supersheets-mount"' EXIT
+          env -u QT_PLUGIN_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH "$RUNNER_TEMP/supersheets-mount/SuperSheetsNative.app/Contents/MacOS/SuperSheetsNative" --smoke-test
       - uses: actions/upload-artifact@v4
         with:
           name: SuperSheets-${{ matrix.os }}
-          path: SuperSheets-*.zip
+          path: |
+            SuperSheets-*.exe
+            SuperSheets-*.dmg
           if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [web, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches application version
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^project\(SuperSheetsNative VERSION ([0-9.]+) LANGUAGES CXX\).*/\1/p' native/CMakeLists.txt)
+          test -n "$version" && test "v$version" = "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SuperSheets-*
+          merge-multiple: true
+          path: release-assets
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f release-assets/SuperSheets-Windows-x64-Setup.exe
+          test -f release-assets/SuperSheets-macOS-arm64.dmg
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "SuperSheets Music Native $GITHUB_REF_NAME" --notes-file native/RELEASE_NOTES.md release-assets/SuperSheets-Windows-x64-Setup.exe release-assets/SuperSheets-macOS-arm64.dmg
