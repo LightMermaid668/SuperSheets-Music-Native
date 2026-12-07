@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QStandardPaths>
@@ -322,7 +323,15 @@ public:
 class MainWindow : public QMainWindow {
 public:
     ScoreView *view = nullptr;
+    QAction *fullscreenAction = nullptr;
 protected:
+    void changeEvent(QEvent *event) override {
+        QMainWindow::changeEvent(event);
+        if (event->type()==QEvent::WindowStateChange && fullscreenAction) {
+            const QSignalBlocker blocker(fullscreenAction);
+            fullscreenAction->setChecked(isFullScreen());
+        }
+    }
     void closeEvent(QCloseEvent *event) override {
         if (view && !view->flush()) { event->ignore(); return; }
         QMainWindow::closeEvent(event);
@@ -369,7 +378,10 @@ int main(int argc, char **argv) {
     auto *pageNumber=new QSpinBox(&window); pageNumber->setRange(0,0); pageNumber->setPrefix(QObject::tr("ページ "));
     pageNumber->setAccessibleName(QObject::tr("表示ページ"));
     auto *pageTotal=new QLabel(" / 0",&window);
-    fileMenu->addAction(open); toolbar->addAction(open); toolbar->addSeparator();
+    fileMenu->addAction(open);
+    auto *quit=fileMenu->addAction(QObject::tr("終了")); quit->setMenuRole(QAction::QuitRole); quit->setShortcut(QKeySequence::Quit);
+    QObject::connect(quit,&QAction::triggered,&window,&QWidget::close);
+    toolbar->addAction(open); toolbar->addSeparator();
     toolbar->addAction(prev); toolbar->addWidget(pageNumber); toolbar->addWidget(pageTotal); toolbar->addAction(next); toolbar->addSeparator();
     auto *modes=new QActionGroup(&window); modes->setExclusive(true);
     auto addMode=[&](const QString &name, ScoreView::DisplayMode mode, bool selected) {
@@ -386,7 +398,12 @@ int main(int argc, char **argv) {
     auto *zoomIn=viewMenu->addAction(QObject::tr("拡大")); zoomIn->setShortcut(QKeySequence::ZoomIn);
     auto *zoomOut=viewMenu->addAction(QObject::tr("縮小")); zoomOut->setShortcut(QKeySequence::ZoomOut);
     auto *fit=viewMenu->addAction(QObject::tr("画面に合わせる"));
-    auto *full=viewMenu->addAction(QObject::tr("フルスクリーン")); full->setCheckable(true); full->setShortcut(QKeySequence(Qt::Key_F11));
+    auto *full=viewMenu->addAction(QObject::tr("フルスクリーン")); full->setCheckable(true); window.fullscreenAction=full;
+#ifdef Q_OS_MACOS
+    full->setShortcuts({QKeySequence(Qt::CTRL | Qt::META | Qt::Key_F),QKeySequence(Qt::Key_F11)});
+#else
+    full->setShortcut(QKeySequence(Qt::Key_F11));
+#endif
     auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカット")); shortcuts->setShortcut(QKeySequence::HelpContents);
     helpMenu->addAction(updates);
     QObject::connect(shortcuts,&QAction::triggered,&window,[&window] {
@@ -405,7 +422,7 @@ int main(int argc, char **argv) {
     QObject::connect(zoomIn,&QAction::triggered,view,[view] { view->setZoom(view->zoomFactor()*1.2); });
     QObject::connect(zoomOut,&QAction::triggered,view,[view] { view->setZoom(view->zoomFactor()/1.2); });
     QObject::connect(fit,&QAction::triggered,view,[view] { view->setZoom(1.0); });
-    QObject::connect(full,&QAction::toggled,&window,[&window](bool enabled) { if (enabled) window.showFullScreen(); else window.showNormal(); });
+    QObject::connect(full,&QAction::toggled,&window,[&window](bool enabled) { window.setWindowState(enabled ? window.windowState() | Qt::WindowFullScreen : window.windowState() & ~Qt::WindowFullScreen); });
     auto *network = new QNetworkAccessManager(&window);
     QObject::connect(updates,&QAction::triggered,&window,[network,updates,&window] {
         updates->setEnabled(false);
