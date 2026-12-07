@@ -40,10 +40,12 @@ jobs:
       - name: Configure CMake
         shell: pwsh
         run: |
-          cmake -S native -B build 2>&1 | Tee-Object -FilePath configure.log
-          if ($LASTEXITCODE -ne 0) {
-            Get-Content configure.log | Select-Object -Last 40 | ForEach-Object { Write-Output "::error::$_" }
-            exit $LASTEXITCODE
+          $process = Start-Process cmake -ArgumentList '-S','native','-B','build' -Wait -PassThru -NoNewWindow -RedirectStandardOutput configure.log -RedirectStandardError configure-error.log
+          Get-Content configure.log
+          Get-Content configure-error.log
+          if ($process.ExitCode -ne 0) {
+            Get-Content configure-error.log | Select-Object -Last 80 | ForEach-Object { Write-Output "::error::$_" }
+            exit $process.ExitCode
           }
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --output-on-failure
