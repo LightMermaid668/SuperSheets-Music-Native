@@ -180,13 +180,18 @@ protected:
 static bool isNewerRelease(const QByteArray &body, const QString &current) {
     QJsonParseError error;
     auto document = QJsonDocument::fromJson(body, &error);
-    if (error.error != QJsonParseError::NoError || !document.isObject()) return false;
-    QString tag = document.object().value("tag_name").toString();
-    if (tag.startsWith('v')) tag.remove(0, 1);
-    qsizetype parsed = 0;
-    QVersionNumber remote = QVersionNumber::fromString(tag, &parsed);
-    return !remote.isNull() && parsed == tag.size() && remote.segmentCount() == 3
-        && QVersionNumber::compare(remote, QVersionNumber::fromString(current)) > 0;
+    if (error.error != QJsonParseError::NoError || !document.isArray()) return false;
+    for (const QJsonValue &entry : document.array()) {
+        auto release = entry.toObject();
+        if (release.value("draft").toBool()) continue;
+        QString tag = release.value("tag_name").toString();
+        if (tag.startsWith('v')) tag.remove(0, 1);
+        qsizetype parsed = 0;
+        QVersionNumber remote = QVersionNumber::fromString(tag, &parsed);
+        if (!remote.isNull() && parsed == tag.size() && remote.segmentCount() == 3
+            && QVersionNumber::compare(remote, QVersionNumber::fromString(current)) > 0) return true;
+    }
+    return false;
 }
 
 #ifndef SUPERSHEETS_TEST
@@ -210,7 +215,7 @@ int main(int argc, char **argv) {
     auto *network = new QNetworkAccessManager(&window);
     QObject::connect(updates,&QPushButton::clicked,&window,[network,updates,&window] {
         updates->setEnabled(false);
-        QNetworkRequest request(QUrl("https://api.github.com/repos/LightMermaid668/SuperSheets-Music-Native/releases/latest"));
+        QNetworkRequest request(QUrl("https://api.github.com/repos/LightMermaid668/SuperSheets-Music-Native/releases?per_page=30"));
         request.setRawHeader("User-Agent", "SuperSheetsNative/" SUPERSHEETS_VERSION);
         request.setRawHeader("Accept", "application/vnd.github+json");
         request.setTransferTimeout(10000);
@@ -223,9 +228,9 @@ int main(int argc, char **argv) {
                 QMessageBox::warning(&window,QObject::tr("更新の確認"),QObject::tr("GitHubのリリースを確認できませんでした。通信状態をご確認ください。"));
             } else if (isNewerRelease(reply->readAll(), QStringLiteral(SUPERSHEETS_VERSION))) {
                 if (QMessageBox::question(&window,QObject::tr("更新があります"),QObject::tr("新しいバージョンがあります。GitHubのダウンロードページを開きますか？")) == QMessageBox::Yes)
-                    QDesktopServices::openUrl(QUrl("https://github.com/LightMermaid668/SuperSheets-Music-Native/releases/latest"));
+                    QDesktopServices::openUrl(QUrl("https://github.com/LightMermaid668/SuperSheets-Music-Native/releases"));
             } else {
-                QMessageBox::information(&window,QObject::tr("更新の確認"),QObject::tr("新しい正式版はありません。"));
+                QMessageBox::information(&window,QObject::tr("更新の確認"),QObject::tr("新しいバージョンはありません。"));
             }
             reply->deleteLater();
         });

@@ -1,4 +1,4 @@
-SuperSheets Music Native の初期版です。PDF・画像表示、ページ移動、手書き注釈、GitHub上の新バージョンの確認に対応しています。
+SuperSheets Music Native のベータ版です。PDF・画像表示、ページ移動、手書き注釈、GitHub上の新バージョンの確認に対応しています。
 
 Windows x64: `SuperSheets-Windows-x64-Setup.exe` を実行してください。Mac（Apple Silicon）: `SuperSheets-macOS-arm64.dmg` を開き、アプリをApplicationsへコピーしてください。
 

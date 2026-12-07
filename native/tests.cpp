@@ -39,9 +39,10 @@ void NativeTests::imageInkPersists() {
 }
 
 void NativeTests::versions() {
-    QVERIFY(isNewerRelease(R"({"tag_name":"v0.2.0"})", "0.1.0"));
-    QVERIFY(!isNewerRelease(R"({"tag_name":"v0.1.0"})", "0.1.0"));
-    QVERIFY(!isNewerRelease(R"({"tag_name":"v0.2.0-rc1"})", "0.1.0"));
+    QVERIFY(isNewerRelease(R"([{"tag_name":"v0.2.0","prerelease":true}])", "0.1.0"));
+    QVERIFY(!isNewerRelease(R"([{"tag_name":"v0.1.0"}])", "0.1.0"));
+    QVERIFY(!isNewerRelease(R"([{"tag_name":"v0.2.0-rc1"}])", "0.1.0"));
+    QVERIFY(!isNewerRelease(R"([{"tag_name":"v0.2.0","draft":true}])", "0.1.0"));
     QVERIFY(!isNewerRelease("invalid json", "0.1.0"));
 }
 

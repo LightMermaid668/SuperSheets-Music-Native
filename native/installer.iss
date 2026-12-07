@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #endif
 #ifndef SourceDir
 #error SourceDir must point to the deployed Windows application directory
@@ -14,7 +14,7 @@ AppName=SuperSheets Music Native
 AppVersion={#MyAppVersion}
 AppPublisher=SuperSheets Music
 AppPublisherURL=https://github.com/LightMermaid668/SuperSheets-Music-Native
-AppUpdatesURL=https://github.com/LightMermaid668/SuperSheets-Music-Native/releases/latest
+AppUpdatesURL=https://github.com/LightMermaid668/SuperSheets-Music-Native/releases
 DefaultDirName={localappdata}\Programs\SuperSheets Music Native
 DefaultGroupName=SuperSheets Music Native
 PrivilegesRequired=lowest

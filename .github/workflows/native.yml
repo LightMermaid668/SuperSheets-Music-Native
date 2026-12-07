@@ -128,4 +128,4 @@ jobs:
         run: |
           test -f release-assets/SuperSheets-Windows-x64-Setup.exe
           test -f release-assets/SuperSheets-macOS-arm64.dmg
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "SuperSheets Music Native $GITHUB_REF_NAME" --notes-file native/RELEASE_NOTES.md release-assets/SuperSheets-Windows-x64-Setup.exe release-assets/SuperSheets-macOS-arm64.dmg
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "SuperSheets Music Native $GITHUB_REF_NAME Beta" --notes-file native/RELEASE_NOTES.md release-assets/SuperSheets-Windows-x64-Setup.exe release-assets/SuperSheets-macOS-arm64.dmg
