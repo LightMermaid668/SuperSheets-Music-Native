@@ -84,6 +84,7 @@ void NativeTests::pdfPages() {
     QFile annotations(dir.filePath("annotations/" + QString::fromLatin1(hash.result().toHex()) + ".json"));
     QVERIFY(annotations.open(QIODevice::ReadOnly));
     const auto data = QJsonDocument::fromJson(annotations.readAll()).object();
+    annotations.close();
     QCOMPARE(data.value("0").toArray().size(), 1);
     QCOMPARE(data.value("1").toArray().size(), 1);
     view.setFocus();

@@ -62,7 +62,17 @@ jobs:
             exit $process.ExitCode
           }
       - run: cmake --build build --config Release --parallel 2
-      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Run native tests
+        shell: pwsh
+        run: |
+          $process = Start-Process ctest -ArgumentList '--test-dir','build','-C','Release','--output-on-failure' -Wait -PassThru -NoNewWindow -RedirectStandardOutput tests.log -RedirectStandardError tests-error.log
+          Get-Content tests.log
+          Get-Content tests-error.log
+          if ($process.ExitCode -ne 0) {
+            Get-Content tests.log | Select-Object -Last 80 | ForEach-Object { Write-Output "::error::$_" }
+            Get-Content tests-error.log | Select-Object -Last 80 | ForEach-Object { Write-Output "::error::$_" }
+            exit $process.ExitCode
+          }
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
