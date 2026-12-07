@@ -1,4 +1,4 @@
-SuperSheets Music Native のベータ版です。PDF・画像表示、ページ移動、手書き注釈、GitHub上の新バージョンの確認に対応しています。
+SuperSheets Music Native のベータ版です。1ページ・横2ページの見開き・縦スクロール表示、ページ移動、拡大縮小、フルスクリーン、手書き注釈に対応しています。Web版のアイコンをアプリとインストーラーに移行し、メニューとツールバーを整えました。
 
 Windows x64: `SuperSheets-Windows-x64-Setup.exe` を実行してください。Mac（Apple Silicon）: `SuperSheets-macOS-arm64.dmg` を開き、アプリをApplicationsへコピーしてください。
 

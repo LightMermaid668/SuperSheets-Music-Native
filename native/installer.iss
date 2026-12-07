@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #endif
 #ifndef SourceDir
 #error SourceDir must point to the deployed Windows application directory
@@ -25,6 +25,7 @@ OutputBaseFilename=SuperSheets-Windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=AppIcon.ico
 UninstallDisplayIcon={app}\SuperSheetsNative.exe
 CloseApplications=yes
 
