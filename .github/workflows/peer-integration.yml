@@ -50,3 +50,55 @@ jobs:
           curl -fsS http://127.0.0.1:3968/ -o /dev/null
           chrome_path=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
           CHROME_PATH="$chrome_path" PEER_TRIAL="$RUNNER_TEMP/peer-test/peer_trial" node browser_test.js
+  browser-native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Prepare pinned WebRTC library
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'libdatachannel.zip'
+          curl.exe -fsSL --retry 3 -o $archive 'https://github.com/paullouisageneau/libdatachannel/releases/download/v0.25.0/libdatachannel-v0.25.0-windows-x64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9b7b0bc1446af329290adccde2bc17034991b09ec23321e64115ac8fd9330e52') { throw 'WebRTC library checksum mismatch' }
+          Expand-Archive -Path $archive -DestinationPath $env:RUNNER_TEMP
+          "RTC_ROOT=$env:RUNNER_TEMP/libdatachannel-v0.25.0-windows-x64" >> $env:GITHUB_ENV
+      - name: Build native test peer
+        shell: pwsh
+        run: |
+          cmake -S native/peer_integration -B "$env:RUNNER_TEMP/peer-test" "-DLibDataChannel_DIR=$env:RTC_ROOT/lib/cmake/LibDataChannel"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build "$env:RUNNER_TEMP/peer-test" --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install locked test dependencies
+        working-directory: native/peer_integration
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test actual browser and native peer
+        working-directory: native/peer_integration
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'peer-server.log'
+          $err = Join-Path $env:RUNNER_TEMP 'peer-server-error.log'
+          $server = Start-Process node -ArgumentList 'server.js' -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 30; $i++) {
+              try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:3968/' | Out-Null; $ready = $true; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ready) { Get-Content $err; throw 'Local test server did not start' }
+            $env:PATH = "$env:RTC_ROOT/bin;$env:PATH"
+            $env:CHROME_PATH = "${env:ProgramFiles}/Google/Chrome/Application/chrome.exe"
+            if (-not (Test-Path $env:CHROME_PATH)) { throw 'Chrome not found on runner' }
+            $env:PEER_TRIAL = "$env:RUNNER_TEMP/peer-test/Release/peer_trial.exe"
+            node browser_test.js
+            if ($LASTEXITCODE -ne 0) { throw 'Browser/native synchronization failed' }
+          } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }

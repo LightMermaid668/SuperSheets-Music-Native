@@ -40,6 +40,32 @@ jobs:
           arch: ${{ matrix.arch }}
           modules: qtpdf
           cache: true
+      - name: Prepare Windows WebRTC library
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'libdatachannel.zip'
+          curl.exe -fsSL --retry 3 -o $archive 'https://github.com/paullouisageneau/libdatachannel/releases/download/v0.25.0/libdatachannel-v0.25.0-windows-x64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = '9b7b0bc1446af329290adccde2bc17034991b09ec23321e64115ac8fd9330e52'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'WebRTC library checksum mismatch' }
+          Expand-Archive -Path $archive -DestinationPath $env:RUNNER_TEMP
+          "RTC_ROOT=$env:RUNNER_TEMP/libdatachannel-v0.25.0-windows-x64" >> $env:GITHUB_ENV
+      - name: Build macOS WebRTC library
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_root=$(brew --prefix openssl@3)
+          test -f "$openssl_root/lib/libssl.a" || { echo 'Static OpenSSL not installed' >&2; exit 1; }
+          git clone --filter=blob:none --no-checkout https://github.com/paullouisageneau/libdatachannel.git "$RUNNER_TEMP/libdatachannel"
+          git -C "$RUNNER_TEMP/libdatachannel" checkout --detach af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+          git -C "$RUNNER_TEMP/libdatachannel" submodule update --init --recursive --depth 1
+          cmake -S "$RUNNER_TEMP/libdatachannel" -B "$RUNNER_TEMP/rtc-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DNO_MEDIA=ON -DNO_EXAMPLES=ON -DNO_TESTS=ON -DOPENSSL_ROOT_DIR="$openssl_root" -DOPENSSL_USE_STATIC_LIBS=TRUE
+          cmake --build "$RUNNER_TEMP/rtc-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/rtc-build" --prefix "$RUNNER_TEMP/rtc-install"
+          echo "RTC_ROOT=$RUNNER_TEMP/rtc-install" >> "$GITHUB_ENV"
+          echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
       - name: Prepare macOS icon
         if: runner.os == 'macOS'
         shell: bash
@@ -56,7 +82,9 @@ jobs:
       - name: Configure CMake
         shell: pwsh
         run: |
-          $process = Start-Process cmake -ArgumentList '-S','native','-B','build' -Wait -PassThru -NoNewWindow -RedirectStandardOutput configure.log -RedirectStandardError configure-error.log
+          $cmakeArgs = @('-S','native','-B','build','-DSUPERSHEETS_ENABLE_PEER_SYNC=ON',"-DLibDataChannel_DIR=$env:RTC_ROOT/lib/cmake/LibDataChannel")
+          if ($IsMacOS) { $cmakeArgs += "-DOPENSSL_ROOT_DIR=$env:OPENSSL_ROOT_DIR",'-DOPENSSL_USE_STATIC_LIBS=TRUE' }
+          $process = Start-Process cmake -ArgumentList $cmakeArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput configure.log -RedirectStandardError configure-error.log
           Get-Content configure.log
           Get-Content configure-error.log
           if ($process.ExitCode -ne 0) {
@@ -82,6 +110,7 @@ jobs:
           trap { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
           New-Item -ItemType Directory -Force -Path package/windows | Out-Null
           Copy-Item build/Release/SuperSheetsNative.exe package/windows/
+          Copy-Item "$env:RTC_ROOT/bin/datachannel.dll" package/windows/
           windeployqt --release --no-translations package/windows/SuperSheetsNative.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # GitHub runners have the runtime installed globally, which masks missing DLLs.
@@ -96,7 +125,7 @@ jobs:
           $runtimeFiles = @(Get-ChildItem $crtDir -Filter '*.dll' -File)
           if ($runtimeFiles.Count -eq 0) { throw 'Visual C++ runtime directory contains no DLLs' }
           Copy-Item (Join-Path $crtDir '*.dll') package/windows/
-          $requiredRuntime = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+          $requiredRuntime = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'datachannel.dll')
           foreach ($dll in $requiredRuntime) {
             if (-not (Test-Path (Join-Path 'package/windows' $dll) -PathType Leaf)) { throw "Required runtime missing: $dll" }
           }
@@ -116,6 +145,7 @@ jobs:
           $testDir = Join-Path $env:RUNNER_TEMP 'SuperSheetsInstallTest'
           $installer = Start-Process -FilePath (Resolve-Path SuperSheets-Windows-x64-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$testDir" -Wait -PassThru
           if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
+          if (-not (Test-Path (Join-Path $testDir 'datachannel.dll') -PathType Leaf)) { throw 'Installed WebRTC library missing' }
           foreach ($runtimeFile in $runtimeFiles) {
             $dll = $runtimeFile.Name
             $installed = Join-Path $testDir $dll

@@ -314,7 +314,7 @@ class WebRTCManager {
         let dataCopy;
         try {
             if (fileData instanceof Uint8Array) {
-                dataCopy = new Uint8Array(Array.from(fileData));
+                dataCopy = new Uint8Array(fileData);
             } else if (fileData instanceof ArrayBuffer) {
                 dataCopy = new Uint8Array(new ArrayBuffer(fileData.byteLength));
                 new Uint8Array(dataCopy).set(new Uint8Array(fileData));

@@ -200,6 +200,8 @@ void NativeTests::importAndTools() {
     QImage image(200,200,QImage::Format_RGB32); image.fill(Qt::white); QVERIFY(image.save(source));
     QString error; const QString imported=importScore(source,dir.path(),&error); QVERIFY2(!imported.isEmpty(),qPrintable(error));
     QCOMPARE(importScore(source,dir.path(),&error),imported);
+    const QString received=importScore(source,dir.path(),&error,QString::fromUtf8("受信楽譜"));
+    QVERIFY2(!received.isEmpty(),qPrintable(error)); QVERIFY(received.endsWith(QString::fromUtf8("受信楽譜.png")));
     ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(imported));
     view.setTool(ScoreView::Tool::Highlighter);
     QTest::mouseClick(view.viewport(),Qt::LeftButton,Qt::NoModifier,QPoint(200,200));

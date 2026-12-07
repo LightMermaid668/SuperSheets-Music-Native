@@ -43,6 +43,7 @@
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QShortcut>
@@ -65,6 +66,9 @@
 #include <QtMath>
 #include <functional>
 #include "setlists.h"
+#ifdef SUPERSHEETS_ENABLE_PEER_SYNC
+#include "peer_sync.h"
+#endif
 
 struct Stroke { QColor color; QVector<QPointF> points; double width=0.003; };
 
@@ -518,6 +522,7 @@ public:
     void changePage(int delta) { goToPage(page+delta*(mode==DisplayMode::TwoPages ? 2 : 1)); }
     int currentPage() const { return count ? page+1 : 0; }
     int pageCount() const { return count; }
+    QString filePath() const { return sourcePath; }
     QRectF pageViewportRect(int index) const { return pageRects.value(index).translated(-horizontalScrollBar()->value(),-verticalScrollBar()->value()); }
     DisplayMode displayMode() const { return mode; }
     void setDisplayMode(DisplayMode value) {
@@ -623,7 +628,7 @@ public:
     }
 };
 
-static QString importScore(const QString &source, const QString &root, QString *error) {
+static QString importScore(const QString &source, const QString &root, QString *error, const QString &displayName={}) {
     QFile input(source);
     if (!input.open(QIODevice::ReadOnly)) { *error=QObject::tr("ファイルを読み込めません"); return {}; }
     const QString suffix=QFileInfo(source).suffix().toLower();
@@ -636,7 +641,9 @@ static QString importScore(const QString &source, const QString &root, QString *
     if (!hash.addData(&input) || !input.seek(0)) { *error=QObject::tr("ファイルを読み込めません"); return {}; }
     const QString directory=root+"/library";
     if (!QDir().mkpath(directory)) { *error=QObject::tr("ライブラリを作成できません"); return {}; }
-    const QString target=directory+"/"+QString::fromLatin1(hash.result().toHex())+"-"+QFileInfo(source).fileName();
+    QString name=displayName.isEmpty()?QFileInfo(source).fileName():QFileInfo(displayName).fileName();
+    if (!displayName.isEmpty() && QFileInfo(name).suffix().compare(suffix,Qt::CaseInsensitive)!=0) name+="."+suffix;
+    const QString target=directory+"/"+QString::fromLatin1(hash.result().toHex())+"-"+name;
     if (QFile::exists(target)) return target;
     QSaveFile output(target);
     if (!output.open(QIODevice::WriteOnly)) { *error=QObject::tr("ライブラリに保存できません"); return {}; }
@@ -736,6 +743,11 @@ int main(int argc, char **argv) {
     auto *viewMenu=window.menuBar()->addMenu(QObject::tr("表示"));
     auto *editMenu=window.menuBar()->addMenu(QObject::tr("書き込み"));
     auto *helpMenu=window.menuBar()->addMenu(QObject::tr("ヘルプ"));
+#ifdef SUPERSHEETS_ENABLE_PEER_SYNC
+    auto *peer=new PeerSync(&window);
+    bool remotePageChange=false;
+    QString sharedFile;
+#endif
     auto makeAction=[&window](const QString &text, QStyle::StandardPixmap icon) { return new QAction(window.style()->standardIcon(icon),text,&window); };
     auto *open=makeAction(QObject::tr("ライブラリ"),QStyle::SP_DialogOpenButton);
     auto *prev=makeAction(QObject::tr("前"),QStyle::SP_ArrowBack); prev->setToolTip(QObject::tr("前のページ"));
@@ -825,6 +837,24 @@ int main(int argc, char **argv) {
     QObject::connect(navigation,&QTabBar::currentChanged,autoScroll,[=](int index) { if (index==0) autoScroll->stop(); });
     auto *preferences=new QAction(QObject::tr("設定…"),&window); preferences->setMenuRole(QAction::PreferencesRole); fileMenu->addAction(preferences);
     auto *preferencesButton=new QToolButton(header); preferencesButton->setDefaultAction(preferences); preferencesButton->setToolButtonStyle(Qt::ToolButtonTextOnly); preferencesButton->setMinimumSize(80,42); headerLayout->addWidget(preferencesButton);
+#ifdef SUPERSHEETS_ENABLE_PEER_SYNC
+    auto *syncMenu=new QMenu(&window);
+    auto *connectWeb=syncMenu->addAction(QObject::tr("Web版に接続…"));
+    auto *sendWeb=syncMenu->addAction(QObject::tr("楽譜の原本をWeb版へ送る")); sendWeb->setToolTip(QObject::tr("手書き注釈は送信されません")); sendWeb->setEnabled(false);
+    auto *disconnectWeb=syncMenu->addAction(QObject::tr("切断")); disconnectWeb->setEnabled(false);
+    auto *syncButton=new QToolButton(header); syncButton->setText(QObject::tr("Web連携")); syncButton->setMinimumSize(90,42); syncButton->setPopupMode(QToolButton::InstantPopup); syncButton->setMenu(syncMenu); headerLayout->insertWidget(headerLayout->count()-1,syncButton);
+    auto *syncStatus=new QLabel(QObject::tr("未接続"),header); headerLayout->insertWidget(headerLayout->count()-1,syncStatus);
+    fileMenu->addSeparator(); fileMenu->addAction(connectWeb); fileMenu->addAction(sendWeb); fileMenu->addAction(disconnectWeb);
+    QObject::connect(connectWeb,&QAction::triggered,&window,[&] {
+        bool ok=false; const QString id=QInputDialog::getText(&window,QObject::tr("Web版に接続"),QObject::tr("Web版に表示されたホストIDまたは接続URLを入力してください。\n接続後、楽譜とページを同期できます。"),QLineEdit::Normal,{},&ok);
+        if (!ok) return; QString error; sharedFile.clear();
+        if (!peer->connectTo(id,&error)) QMessageBox::warning(&window,QObject::tr("接続できません"),error);
+    });
+    QObject::connect(disconnectWeb,&QAction::triggered,peer,[&] { peer->disconnectPeer(); sharedFile.clear(); syncStatus->setText(QObject::tr("未接続")); });
+    QObject::connect(peer,&PeerSync::statusChanged,&window,[=,&window](const QString &message) { syncStatus->setText(peer->isConnected()?QObject::tr("接続中"):QObject::tr("未接続")); window.statusBar()->showMessage(message,10000); });
+    QObject::connect(peer,&PeerSync::progress,&window,[&window](const QString &message) { window.statusBar()->showMessage(message,5000); });
+    QObject::connect(peer,&PeerSync::connectedChanged,&window,[=,&sharedFile](bool connected) { connectWeb->setEnabled(!connected); disconnectWeb->setEnabled(connected); sendWeb->setEnabled(connected && view->pageCount()>0); if (!connected) sharedFile.clear(); syncStatus->setText(connected?QObject::tr("接続中"):QObject::tr("未接続")); });
+#endif
     for (auto *bar:{pageToolbar,displayToolbar,inkToolbar}) for (auto *button:bar->findChildren<QToolButton*>()) button->setMinimumSize(58,42);
     auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカットの設定…"));
     helpMenu->addAction(updates);
@@ -838,7 +868,17 @@ int main(int argc, char **argv) {
     QObject::connect(preferences,&QAction::triggered,&window,showPreferences);
     QObject::connect(shortcuts,&QAction::triggered,&window,showPreferences);
     auto refresh=[=,&window] { pageNumber->blockSignals(true); pageNumber->setRange(view->pageCount()?1:0,view->pageCount()); pageNumber->setValue(view->currentPage()); pageNumber->blockSignals(false); pageTotal->setText(" / "+QString::number(view->pageCount())); prev->setEnabled(view->currentPage()>1); next->setEnabled(view->currentPage()+(view->displayMode()==ScoreView::DisplayMode::TwoPages ? 1 : 0)<view->pageCount()); exportAction->setEnabled(view->pageCount()>0); window.statusBar()->showMessage(view->pageCount() ? QObject::tr("ページ %1 / %2").arg(view->currentPage()).arg(view->pageCount()) : QObject::tr("PDFまたは画像を開いてください")); };
-    view->onPageChanged=refresh; refresh();
+#ifdef SUPERSHEETS_ENABLE_PEER_SYNC
+    view->onPageChanged=[=,&remotePageChange,&sharedFile] { refresh(); sendWeb->setEnabled(peer->isConnected() && view->pageCount()>0); if (!remotePageChange && peer->isConnected() && !sharedFile.isEmpty() && view->filePath()==sharedFile && view->pageCount()>0) peer->sendPage(view->currentPage()-1,view->pageCount()); };
+    QObject::connect(peer,&PeerSync::pageReceived,&window,[=,&remotePageChange,&sharedFile](int page,int total) {
+        if (sharedFile.isEmpty() || view->filePath()!=sharedFile || total!=view->pageCount()) return;
+        QScopedValueRollback<bool> guard(remotePageChange,true); view->goToPage(page);
+    });
+    QObject::connect(peer,&PeerSync::fileSent,&window,[&sharedFile](const QString &path) { sharedFile=QFileInfo(path).canonicalFilePath(); });
+#else
+    view->onPageChanged=refresh;
+#endif
+    refresh();
     const QString libraryRoot=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     Setlists setlists(libraryRoot+"/setlists.json"); QString setlistError; const bool setlistsReady=setlists.load(&setlistError);
     if (!setlistsReady) QTimer::singleShot(0,&window,[&window,setlistError] { QMessageBox::warning(&window,QObject::tr("セットリスト"),setlistError); });
@@ -935,6 +975,22 @@ int main(int argc, char **argv) {
         listChoice->setCurrentIndex(0); populateLibrary(); for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) library->setCurrentRow(i);
         openSelected();
     });
+#ifdef SUPERSHEETS_ENABLE_PEER_SYNC
+    QObject::connect(sendWeb,&QAction::triggered,&window,[=,&window] {
+        const QString path=view->filePath(), filename=QFileInfo(path).fileName(), suffix=QFileInfo(path).suffix().toLower();
+        const QString name=filename.size()>65 && filename[64]=='-' ? filename.mid(65) : filename;
+        const QString mime=suffix=="pdf"?QStringLiteral("application/pdf") : suffix=="png"?QStringLiteral("image/png") : (suffix=="jpg" || suffix=="jpeg")?QStringLiteral("image/jpeg") : suffix=="gif"?QStringLiteral("image/gif") : QString();
+        QString error; if (!peer->sendFile(path,name,mime,&error)) QMessageBox::warning(&window,QObject::tr("送信できません"),error);
+    });
+    QObject::connect(peer,&PeerSync::fileReceived,&window,[=,&window,&remotePageChange,&sharedFile](const QString &source,const QString &name,const QString &) {
+        QString error; const QString path=importScore(source,libraryRoot,&error,name);
+        if (path.isEmpty()) { QMessageBox::warning(&window,QObject::tr("楽譜を受信できません"),error); return; }
+        QScopedValueRollback<bool> guard(remotePageChange,true);
+        listChoice->setCurrentIndex(0); populateLibrary();
+        for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) { library->setCurrentRow(i); break; }
+        openSelected(); if (view->filePath()==QFileInfo(path).canonicalFilePath()) sharedFile=view->filePath();
+    });
+#endif
     QObject::connect(prev,&QAction::triggered,[=] { view->changePage(-1); });
     QObject::connect(next,&QAction::triggered,[=] { view->changePage(1); });
     QObject::connect(pageNumber,qOverload<int>(&QSpinBox::valueChanged),view,[view](int n) { if (n>0) view->goToPage(n-1); });

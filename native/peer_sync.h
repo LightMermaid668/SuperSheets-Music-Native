@@ -40,5 +40,6 @@ signals:
     void pageReceived(int page, int totalPages);
     // This path is a temporary file and must be consumed synchronously.
     void fileReceived(const QString &path, const QString &name, const QString &mime);
+    void fileSent(const QString &path);
     void progress(const QString &text);
 };

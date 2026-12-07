@@ -11,3 +11,5 @@ Qt source and third-party notices for the corresponding version:
 The application uses shared Qt libraries. Compatible modified Qt libraries may be substituted. Build instructions for the application are in README.md and its source is at https://github.com/LightMermaid668/SuperSheets-Music-Native . The binaries are not code-signed or notarized.
 
 The Windows distribution also includes Microsoft Visual C++ Redistributable runtime libraries, copyright Microsoft Corporation, redistributed from the Visual Studio installation used to build the application.
+
+Web synchronization uses libdatachannel 0.25.0 and libjuice, both under the Mozilla Public License 2.0. Their source, including the exact dependency revisions, is available at https://github.com/paullouisageneau/libdatachannel/tree/af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc . The Windows package includes the upstream prebuilt libdatachannel DLL; the macOS package builds it without media support. Both use usrsctp and OpenSSL; the Windows binary also includes libsrtp. License texts are provided in the accompanying licenses directory. plog is also used under the MIT license.

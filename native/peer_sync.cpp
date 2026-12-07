@@ -7,6 +7,8 @@
 #include <QJsonObject>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QNetworkProxyFactory>
+#include <QNetworkProxyQuery>
 #include <QRegularExpression>
 #include <QSslCertificate>
 #include <QSslConfiguration>
@@ -90,6 +92,15 @@ bool PeerSync::connectTo(const QString &input, QString *error, const QUrl &signa
     const std::weak_ptr<Session> weak=s; const std::weak_ptr<Dispatch> bridge=dispatch;
     try {
         rtc::WebSocket::Configuration socketConfig; socketConfig.maxMessageSize=1024*1024;
+        if (!local) {
+            QUrl proxyTarget=signaling; proxyTarget.setScheme("https");
+            for (const auto &proxy:QNetworkProxyFactory::systemProxyForQuery(QNetworkProxyQuery(proxyTarget))) {
+                if (proxy.type()==QNetworkProxy::NoProxy) break;
+                if (proxy.type()==QNetworkProxy::HttpProxy && !proxy.hostName().isEmpty() && proxy.port()>0 && proxy.user().isEmpty() && proxy.password().isEmpty()) {
+                    socketConfig.proxyServer=rtc::ProxyServer(rtc::ProxyServer::Type::Http,proxy.hostName().toStdString(),proxy.port()); break;
+                }
+            }
+        }
         QByteArray certificates; for (const auto &cert:QSslConfiguration::systemCaCertificates()) certificates+=cert.toPem();
         if (!certificates.isEmpty()) socketConfig.caCertificatePemFile=certificates.toStdString();
         s->socket=std::make_shared<rtc::WebSocket>(socketConfig);
@@ -185,7 +196,7 @@ bool PeerSync::sendPage(int index,int total) {
 }
 
 bool PeerSync::sendFile(const QString &path,const QString &name,const QString &mime,QString *error) {
-    if (!online || outgoing.isOpen()) { *error=tr("接続されていないか、別の楽譜を送信中です。"); return false; }
+    if (!online || outgoing.isOpen() || receiving) { *error=tr("接続されていないか、別の楽譜を転送中です。"); return false; }
     if (safeName(name).isEmpty() || suffixFor(mime).isEmpty()) { *error=tr("この形式の楽譜は送信できません。"); return false; }
     outgoing.setFileName(path);
     if (!outgoing.open(QIODevice::ReadOnly)) { *error=tr("楽譜を読み込めません。"); return false; }
@@ -200,7 +211,8 @@ void PeerSync::sendNextChunk() {
     auto s=session; if (!s || !online || !outgoing.isOpen()) { sendTimer.stop(); outgoing.close(); return; }
     if (s->channel->bufferedAmount()>512*1024) return;
     if (outgoingSent==outgoingSize) {
-        sendTimer.stop(); outgoing.close(); if (!sendMessage({{"type","file-end"}})) { fail(tr("楽譜を送信できませんでした。")); return; }
+        sendTimer.stop(); const QString path=outgoing.fileName(); outgoing.close(); if (!sendMessage({{"type","file-end"}})) { fail(tr("楽譜を送信できませんでした。")); return; }
+        emit fileSent(path);
         emit progress(tr("楽譜を送信しました。")); return;
     }
     const QByteArray chunk=outgoing.read(qMin<qint64>(FileChunkBytes,outgoingSize-outgoingSent));
@@ -216,6 +228,7 @@ void PeerSync::handleMessage(const QVariantMap &message) {
         return;
     }
     if (type=="file-start") {
+        if (outgoing.isOpen()) { fail(tr("楽譜の同時転送はできません。再接続してからお試しください。")); return; }
         bool ok=false; const qint64 size=message.value("totalSize").toLongLong(&ok); const QString mime=message.value("fileType").toString(), name=safeName(message.value("fileName").toString()), suffix=suffixFor(mime);
         if (!ok || size<=0 || size>MaxFileBytes || name.isEmpty() || suffix.isEmpty()) { fail(tr("受信した楽譜の形式またはサイズが不正です。")); return; }
         incoming=std::make_unique<QTemporaryFile>(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath("supersheets-XXXXXX"+suffix));
@@ -231,5 +244,13 @@ void PeerSync::handleMessage(const QVariantMap &message) {
         if (incomingReceived!=incomingSize || !incoming->flush()) { fail(tr("楽譜を最後まで受信できませんでした。")); return; }
         incoming->close(); receiving=false; const QString path=incoming->fileName();
         emit fileReceived(path,incomingName,incomingType); incoming.reset(); emit progress(tr("楽譜を受信しました。"));
+    }
+    if (type=="file") {
+        const QVariant data=message.value("data");
+        if (data.metaType().id()!=QMetaType::QByteArray) { fail(tr("受信データが不正です。")); return; }
+        const QByteArray bytes=data.toByteArray();
+        handleMessage({{"type","file-start"},{"fileName",message.value("fileName")},{"fileType",message.value("fileType")},{"totalSize",bytes.size()}});
+        for (qsizetype offset=0;receiving && offset<bytes.size();offset+=FileChunkBytes) handleMessage({{"type","file-chunk"},{"chunk",bytes.mid(offset,FileChunkBytes)}});
+        if (receiving) handleMessage({{"type","file-end"}});
     }
 }
