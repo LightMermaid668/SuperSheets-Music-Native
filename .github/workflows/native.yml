@@ -36,7 +36,8 @@ jobs:
         with:
           version: '6.8.3'
           arch: ${{ matrix.arch }}
-          modules: qtwebengine
+          modules: qtpdf
+          cache: true
       - name: Configure CMake
         shell: pwsh
         run: |
