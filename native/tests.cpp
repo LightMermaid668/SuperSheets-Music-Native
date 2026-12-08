@@ -14,6 +14,7 @@ private slots:
     void pdfPages();
     void spreadNavigation();
     void smoothInk();
+    void tabletPressure();
     void importAndTools();
     void touchNavigation();
     void shortcutSettings();
@@ -23,6 +24,45 @@ private slots:
     void peerBinaryPack();
     void versions();
 };
+
+void NativeTests::tabletPressure() {
+    QImage painted(400,400,QImage::Format_ARGB32); painted.fill(Qt::white);
+    Stroke stroke{Qt::red,{{0.1,0.5},{0.5,0.5},{0.9,0.5}},0.08,{0.0,0.5,1.0}};
+    { QPainter painter(&painted); paintInk(painter,{stroke},QRectF(0,0,400,400)); }
+    auto inkHeight=[&](int x) { int height=0; for (int y=170;y<230;++y) { const QColor c=painted.pixelColor(x,y); if (c.red()>180 && c.green()<100 && c.blue()<100) ++height; } return height; };
+    QVERIFY(inkHeight(100)>0); QVERIFY(inkHeight(300)>inkHeight(100)+5);
+    QImage crossing(400,400,QImage::Format_ARGB32); crossing.fill(Qt::white);
+    Stroke loop{Qt::red,{{0.1,0.5},{0.9,0.5},{0.1,0.5},{0.9,0.5}},0.04,{1,1,1,1}};
+    { QPainter painter(&crossing); paintInk(painter,{loop},QRectF(0,0,400,400)); }
+    const QColor center=crossing.pixelColor(200,200); QVERIFY(center.red()>180 && center.green()<100 && center.blue()<100);
+    QImage figure(400,400,QImage::Format_ARGB32); figure.fill(Qt::white);
+    Stroke figureStroke{Qt::red,{{0.1,0.1},{0.9,0.9},{0.1,0.9},{0.9,0.1}},0.04,{1,1,1,1}};
+    { QPainter painter(&figure); paintInk(painter,{figureStroke},QRectF(0,0,400,400)); }
+    const auto centerline=inkPath(figureStroke.points,QRectF(0,0,400,400));
+    for (int i=0;i<=100;++i) { const QPoint p=centerline.pointAtPercent(i/100.0).toPoint(); const QColor c=figure.pixelColor(p); QVERIFY(c.red()>180 && c.green()<120 && c.blue()<120); }
+    QTemporaryDir dir; QVERIFY(dir.isValid()); const QString path=dir.filePath("score.png");
+    QImage image(200,200,QImage::Format_RGB32); image.fill(Qt::white); QVERIFY(image.save(path));
+    ScoreView view(nullptr,dir.path()); view.resize(400,400); view.show(); QVERIFY(view.open(path)); view.setPen(true);
+    const auto pointDevice=QPointingDevice::primaryPointingDevice();
+    QTabletEvent press(QEvent::TabletPress,pointDevice,QPointF(100,200),QPointF(100,200),0.2,0,0,0,0,0,Qt::NoModifier,Qt::LeftButton,Qt::LeftButton);
+    QTabletEvent move(QEvent::TabletMove,pointDevice,QPointF(200,200),QPointF(200,200),0.6,0,0,0,0,0,Qt::NoModifier,Qt::NoButton,Qt::LeftButton);
+    QTabletEvent release(QEvent::TabletRelease,pointDevice,QPointF(300,200),QPointF(300,200),0.9,0,0,0,0,0,Qt::NoModifier,Qt::LeftButton,Qt::NoButton);
+    QCoreApplication::sendEvent(view.viewport(),&press); QCoreApplication::sendEvent(view.viewport(),&move); QCoreApplication::sendEvent(view.viewport(),&release);
+    QFile file(path); QVERIFY(file.open(QIODevice::ReadOnly)); QCryptographicHash hash(QCryptographicHash::Sha256); QVERIFY(hash.addData(&file));
+    QFile annotations(dir.filePath("annotations/"+QString::fromLatin1(hash.result().toHex())+".json")); QVERIFY(annotations.open(QIODevice::ReadOnly));
+    const auto first=QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray().first().toObject(); annotations.close();
+    const auto pressures=first.value("pressures").toArray(); QCOMPARE(pressures.size(),3); QVERIFY(qAbs(pressures[0].toDouble()-0.2)<0.001); QVERIFY(qAbs(pressures[2].toDouble()-0.9)<0.001);
+    ScoreView reloaded(nullptr,dir.path()); reloaded.resize(400,400); reloaded.show(); QVERIFY(reloaded.open(path)); reloaded.setPen(true);
+    QTest::mouseClick(reloaded.viewport(),Qt::LeftButton,Qt::NoModifier,QPoint(100,100));
+    QVERIFY(annotations.open(QIODevice::ReadOnly)); const auto saved=QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray();
+    QCOMPARE(saved.first().toObject().value("pressures").toArray(),pressures); QCOMPARE(saved.size(),2); annotations.close();
+    reloaded.setPressureEnabled(false);
+    QTabletEvent flatPress(QEvent::TabletPress,pointDevice,QPointF(130,250),QPointF(130,250),0.2,0,0,0,0,0,Qt::NoModifier,Qt::LeftButton,Qt::LeftButton);
+    QTabletEvent flatRelease(QEvent::TabletRelease,pointDevice,QPointF(260,250),QPointF(260,250),0.9,0,0,0,0,0,Qt::NoModifier,Qt::LeftButton,Qt::NoButton);
+    QCoreApplication::sendEvent(reloaded.viewport(),&flatPress); QCoreApplication::sendEvent(reloaded.viewport(),&flatRelease);
+    QVERIFY(annotations.open(QIODevice::ReadOnly)); const auto after=QJsonDocument::fromJson(annotations.readAll()).object().value("0").toArray();
+    QCOMPARE(after.size(),3); QVERIFY(!after.last().toObject().contains("pressures"));
+}
 
 void NativeTests::peerBinaryPack() {
     using namespace PeerBinaryPack;

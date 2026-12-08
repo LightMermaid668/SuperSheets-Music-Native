@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SuperSheetsNative VERSION 0.1.7 LANGUAGES CXX)
+project(SuperSheetsNative VERSION 0.1.8 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Pdf Network)

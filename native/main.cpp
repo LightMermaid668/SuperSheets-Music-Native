@@ -64,13 +64,14 @@
 #include <QWidget>
 #include <QWheelEvent>
 #include <QtMath>
+#include <cmath>
 #include <functional>
 #include "setlists.h"
 #ifdef SUPERSHEETS_ENABLE_PEER_SYNC
 #include "peer_sync.h"
 #endif
 
-struct Stroke { QColor color; QVector<QPointF> points; double width=0.003; };
+struct Stroke { QColor color; QVector<QPointF> points; double width=0.003; QVector<qreal> pressures; };
 
 static QPainterPath inkPath(const QVector<QPointF> &points, const QRectF &rect) {
     QPainterPath path;
@@ -86,10 +87,53 @@ static QPainterPath inkPath(const QVector<QPointF> &points, const QRectF &rect) 
     return path;
 }
 
+static QPainterPath pressureInkPath(const Stroke &stroke,const QRectF &rect) {
+    struct Sample { QPointF point; qreal pressure; };
+    QVector<Sample> samples;
+    auto map=[&rect](const QPointF &p) { return rect.topLeft()+QPointF(p.x()*rect.width(),p.y()*rect.height()); };
+    const auto &points=stroke.points; const auto &pressure=stroke.pressures;
+    if (points.isEmpty() || pressure.size()!=points.size()) return {};
+    samples.append({map(points.first()),pressure.first()});
+    QPointF start=points.first(); qreal startPressure=pressure.first();
+    for (int i=1;i+1<points.size();++i) {
+        const QPointF end=(points[i]+points[i+1])/2; const qreal endPressure=(pressure[i]+pressure[i+1])/2;
+        const QPointF a=map(start), control=map(points[i]), b=map(end);
+        const qreal curvature=QLineF((a+b)/2,control).length()/2;
+        const int steps=qBound(2,qCeil(std::sqrt(curvature/1.5)),16);
+        for (int step=1;step<=steps;++step) {
+            const qreal t=qreal(step)/steps;
+            const qreal u=1-t;
+            samples.append({map(u*u*start+2*u*t*points[i]+t*t*end),u*u*startPressure+2*u*t*pressure[i]+t*t*endPressure});
+        }
+        start=end; startPressure=endPressure;
+    }
+    if (points.size()>1) samples.append({map(points.last()),pressure.last()});
+    const qreal base=qMax(1.0,rect.width()*stroke.width);
+    auto radius=[base](qreal p) { return base*(0.25+0.75*qBound(0.0,p,1.0))/2; };
+    QPainterPath shape; shape.setFillRule(Qt::WindingFill);
+    if (samples.size()==1) { const qreal r=radius(samples.first().pressure); shape.addEllipse(samples.first().point,r,r); return shape; }
+    // Separate clockwise segments preserve ink at crossings and reversals.
+    // One filled path avoids dark seams when a stroke has transparency.
+    for (int i=0;i<samples.size();++i) {
+        const qreal r=radius(samples[i].pressure); shape.addEllipse(samples[i].point,r,r);
+        if (i+1==samples.size()) break;
+        const QPointF delta=samples[i+1].point-samples[i].point; const qreal length=std::hypot(delta.x(),delta.y());
+        if (length<0.0001) continue;
+        const QPointF normal(-delta.y()/length,delta.x()/length);
+        const QPointF from=normal*r, to=normal*radius(samples[i+1].pressure);
+        shape.moveTo(samples[i].point-from); shape.lineTo(samples[i+1].point-to);
+        shape.lineTo(samples[i+1].point+to); shape.lineTo(samples[i].point+from); shape.closeSubpath();
+    }
+    return shape;
+}
+
 static void paintInk(QPainter &painter, const QVector<Stroke> &strokes, const QRectF &rect) {
     painter.setRenderHint(QPainter::Antialiasing);
     for (const auto &stroke:strokes) {
         if (stroke.points.isEmpty()) continue;
+        if (!stroke.pressures.isEmpty() && stroke.pressures.size()==stroke.points.size()) {
+            painter.setPen(Qt::NoPen); painter.setBrush(stroke.color); painter.drawPath(pressureInkPath(stroke,rect)); painter.setBrush(Qt::NoBrush); continue;
+        }
         painter.setPen(QPen(stroke.color,qMax(1.0,rect.width()*stroke.width),Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
         if (stroke.points.size()==1) painter.drawPoint(rect.topLeft()+QPointF(stroke.points.first().x()*rect.width(),stroke.points.first().y()*rect.height()));
         else painter.drawPath(inkPath(stroke.points,rect));
@@ -159,7 +203,7 @@ private:
     QMap<int, QVector<QVector<Stroke>>> undoHistory, redoHistory;
     QString storage, storageRoot, sourcePath;
     int page = 0, count = 0;
-    bool drawing = false, penEnabled = false, dirty = false;
+    bool drawing = false, penEnabled = false, dirty = false, pressureEnabled = true;
     int drawingPage = -1, activePage = 0;
     DisplayMode mode = DisplayMode::Single;
     double zoom = 1.0;
@@ -212,7 +256,9 @@ private:
             for (const auto &s : it.value()) {
                 QJsonArray points;
                 for (const auto &p : s.points) points.append(QJsonArray{p.x(), p.y()});
-                strokes.append(QJsonObject{{"color", s.color.name(QColor::HexArgb)}, {"width",s.width}, {"points", points}});
+                QJsonObject saved{{"color", s.color.name(QColor::HexArgb)}, {"width",s.width}, {"points", points}};
+                if (!s.pressures.isEmpty() && s.pressures.size()==s.points.size()) { QJsonArray pressures; for (qreal pressure:s.pressures) pressures.append(pressure); saved.insert("pressures",pressures); }
+                strokes.append(saved);
             }
             root.insert(QString::number(it.key()), strokes);
         }
@@ -274,7 +320,7 @@ private:
         for (int i=0;i<pageRects.size();++i) if (pageRects[i].contains(pos)) return i;
         return -1;
     }
-    void beginStroke(const QPointF &pos) {
+    void beginStroke(const QPointF &pos, qreal pressure=-1) {
         int hit=pageAt(pos);
         if (!count || !penEnabled || hit<0) return;
         drawing=true; drawingPage=hit; activePage=hit; gestureChanged=false; redoBeforeGesture=redoHistory[hit];
@@ -282,8 +328,9 @@ private:
         checkpoint(hit); gestureChanged=true; dirty=true;
         QColor ink=color; if (tool==Tool::Highlighter) ink.setAlpha(90);
         pages[hit].append(Stroke{ink,{normalized(pos,hit)},tool==Tool::Highlighter?qMin(0.04,penWidth*5):penWidth}); viewport()->update();
+        if (tool==Tool::Pen && std::isfinite(pressure) && pressure>=0) pages[hit].last().pressures.append(qBound(0.0,pressure,1.0));
     }
-    void moveStroke(const QPointF &pos) {
+    void moveStroke(const QPointF &pos, qreal pressure=-1) {
         if (!drawing || drawingPage<0) return;
         if (tool==Tool::Eraser) { eraseAt(pos); return; }
         auto &points=pages[drawingPage].last().points;
@@ -294,6 +341,8 @@ private:
         QRectF changed(map(next),QSizeF(1,1));
         for (int i=qMax(0,static_cast<int>(points.size())-3);i<points.size();++i) changed=changed.united(QRectF(map(points[i]),QSizeF(1,1)));
         points.append(next);
+        auto &pressures=pages[drawingPage].last().pressures;
+        if (!pressures.isEmpty()) pressures.append(std::isfinite(pressure) && pressure>=0?qBound(0.0,pressure,1.0):pressures.last());
         const int margin=qCeil(qMax(1.0,r.width()*pages[drawingPage].last().width))+4;
         viewport()->update(changed.toAlignedRect().adjusted(-margin,-margin,margin,margin));
     }
@@ -442,9 +491,10 @@ protected:
     }
     void tabletEvent(QTabletEvent *e) override {
         if (!count || !penEnabled) { e->ignore(); return; }
-        if (e->type()==QEvent::TabletPress) beginStroke(e->position());
-        else if (e->type()==QEvent::TabletMove && drawing) moveStroke(e->position());
-        else if (e->type()==QEvent::TabletRelease && drawing) { moveStroke(e->position()); endStroke(); }
+        const qreal pressure=pressureEnabled?e->pressure():-1;
+        if (e->type()==QEvent::TabletPress) beginStroke(e->position(),pressure);
+        else if (e->type()==QEvent::TabletMove && drawing) moveStroke(e->position(),pressure);
+        else if (e->type()==QEvent::TabletRelease && drawing) { moveStroke(e->position(),pressure); endStroke(); }
         else { e->ignore(); return; }
         e->accept();
     }
@@ -502,6 +552,8 @@ public:
                     auto o=v.toObject(); Stroke s{QColor(o.value("color").toString()),{}};
                     s.width=qBound(0.0005,o.value("width").toDouble(0.003),0.04);
                     for (const auto &point:o.value("points").toArray()) { auto a=point.toArray(); if (a.size()==2) s.points.append(QPointF(a[0].toDouble(),a[1].toDouble())); }
+                    const auto pressure=o.value("pressures").toArray();
+                    if (pressure.size()==s.points.size() && !pressure.isEmpty()) { for (const auto &value:pressure) { if (!value.isDouble()) { s.pressures.clear(); break; } s.pressures.append(qBound(0.0,value.toDouble(),1.0)); } }
                     if (!s.points.isEmpty()) pages[n].append(s);
                 }
             }
@@ -539,6 +591,7 @@ public:
     void setTool(Tool value) { if (drawing) endStroke(); tool=value; penEnabled=value!=Tool::View; viewport()->setCursor(penEnabled ? Qt::CrossCursor : Qt::ArrowCursor); }
     void setPen(bool on) { setTool(on?Tool::Pen:Tool::View); }
     void setPenWidth(double value) { penWidth=qBound(0.001,value,0.02); }
+    void setPressureEnabled(bool enabled) { pressureEnabled=enabled; }
     void chooseColor() { QColor c=QColorDialog::getColor(color,this); if (c.isValid()) color=c; }
     void undo() { if (drawing) endStroke(); if (!undoHistory[activePage].isEmpty()) { redoHistory[activePage].append(pages[activePage]); pages[activePage]=undoHistory[activePage].takeLast(); dirty=true; save(); viewport()->update(); } }
     void redo() { if (drawing) endStroke(); if (!redoHistory[activePage].isEmpty()) { undoHistory[activePage].append(pages[activePage]); pages[activePage]=redoHistory[activePage].takeLast(); dirty=true; save(); viewport()->update(); } }
@@ -859,6 +912,15 @@ int main(int argc, char **argv) {
     auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカットの設定…"));
     helpMenu->addAction(updates);
     QSettings settings(QSettings::IniFormat,QSettings::UserScope,QStringLiteral("SuperSheets"),QStringLiteral("SuperSheetsNative"));
+    auto *pressureAction=new QAction(QObject::tr("筆圧"),&window); pressureAction->setCheckable(true);
+    pressureAction->setToolTip(QObject::tr("対応するペンの筆圧で線の太さを変えます"));
+    pressureAction->setChecked(settings.value("ink/pressureEnabled",true).toBool()); view->setPressureEnabled(pressureAction->isChecked());
+    inkToolbar->addAction(pressureAction); editMenu->addAction(pressureAction);
+    if (auto *button=qobject_cast<QToolButton*>(inkToolbar->widgetForAction(pressureAction))) button->setMinimumSize(58,42);
+    QObject::connect(pressureAction,&QAction::toggled,&window,[&settings,view,&window](bool enabled) {
+        view->setPressureEnabled(enabled); settings.setValue("ink/pressureEnabled",enabled); settings.sync();
+        if (settings.status()!=QSettings::NoError) QMessageBox::warning(&window,QObject::tr("保存エラー"),QObject::tr("筆圧設定を保存できませんでした。"));
+    });
     auto applyShortcuts=[&] {
         const auto keys=loadShortcuts(settings); view->setNavigationKeys(keys);
         open->setShortcuts(keys.value("open")); undo->setShortcuts(keys.value("undo")); redo->setShortcuts(keys.value("redo")); full->setShortcuts(keys.value("fullscreen"));
