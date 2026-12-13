@@ -2,6 +2,7 @@
 #include "main.cpp"
 #include "peer_binarypack.h"
 #include <QPdfWriter>
+#include <QProxyStyle>
 #include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -12,6 +13,7 @@ class NativeTests : public QObject {
 private slots:
     void imageInkPersists();
     void pdfPages();
+    void pageTurnMotion();
     void spreadNavigation();
     void smoothInk();
     void tabletPressure();
@@ -20,6 +22,7 @@ private slots:
     void shortcutSettings();
     void exportPdf();
     void autoScroll();
+    void scoreShelf();
     void setlists();
     void peerBinaryPack();
     void versions();
@@ -104,6 +107,45 @@ void NativeTests::peerBinaryPack() {
     QCOMPARE(received,big);
     QVariantMap invalidChunk{{"__peerData",1},{"n",0},{"total",100000},{"data",QByteArray("x")}};
     QVERIFY(encoder.pack(invalidChunk,&encoded,&error)); QCOMPARE(assembler.receive(encoded,&received,&error),Reassembler::Result::Error);
+}
+
+void NativeTests::scoreShelf() {
+    const QString a=QString(64,'f')+"-Bach.pdf", b=QString(64,'a')+"-Elgar.pdf";
+    QStringList entries{b,a};
+    sortScores(entries,{});
+    QCOMPARE(entries,QStringList({a,b}));
+    sortScores(entries,{b});
+    QCOMPARE(entries,QStringList({b,a}));
+
+    QWidget host;
+    auto *shelf=createScoreShelf(&host);
+    shelf->resize(600,480);
+    shelf->addItems({"Bach.pdf","Elgar.pdf",QString(130,'X')+".jpg"});
+    shelf->item(2)->setData(ScoreCover::Missing,true);
+    host.show(); shelf->doItemsLayout();
+    QCOMPARE(shelf->viewMode(),QListView::IconMode);
+    QVERIFY(!shelf->accessibleName().isEmpty());
+    QVERIFY(shelf->visualItemRect(shelf->item(0)).width()>=150);
+    QVERIFY(shelf->visualItemRect(shelf->item(0)).height()>=200);
+    shelf->setCurrentRow(0);
+    QCOMPARE(filterScores(shelf,"ELGAR"),1);
+    QCOMPARE(shelf->currentRow(),-1);
+    QVERIFY(shelf->item(0)->isHidden());
+    QVERIFY(!shelf->item(1)->isHidden());
+    QCOMPARE(filterScores(shelf,""),3);
+    QCOMPARE(shelf->item(1)->text(),QString("Elgar.pdf"));
+    shelf->setCurrentRow(1);
+    QSignalSpy activated(shelf,&QListWidget::itemActivated);
+    QTest::keyClick(shelf,Qt::Key_Return);
+    QCOMPARE(activated.count(),1);
+    QTest::keyClick(shelf,Qt::Key_Enter,Qt::KeypadModifier);
+    QCOMPARE(activated.count(),2);
+    QTest::keyClick(shelf,Qt::Key_Return);
+    QCOMPARE(activated.count(),3);
+    shelf->setCurrentRow(-1);
+    QTest::keyClick(shelf,Qt::Key_Return);
+    QCOMPARE(activated.count(),3);
+    QVERIFY(!shelf->grab().isNull());
 }
 
 void NativeTests::setlists() {
@@ -290,6 +332,77 @@ void NativeTests::versions() {
     QVERIFY(!isNewerRelease(R"([{"tag_name":"v0.2.0-rc1"}])", "0.1.0"));
     QVERIFY(!isNewerRelease(R"([{"tag_name":"v0.2.0","draft":true}])", "0.1.0"));
     QVERIFY(!isNewerRelease("invalid json", "0.1.0"));
+}
+
+void NativeTests::pageTurnMotion() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path=dir.filePath("turn.pdf");
+    {
+        QPdfWriter writer(path);
+        QPainter painter(&writer);
+        for (int i=0;i<3;++i) {
+            if (i) QVERIFY(writer.newPage());
+            painter.fillRect(0,0,writer.width(),writer.height(),i==2 ? Qt::blue : Qt::red);
+        }
+    }
+    struct MotionStyle : QProxyStyle {
+        bool animations=true;
+        int styleHint(StyleHint hint,const QStyleOption *option,const QWidget *widget,
+                      QStyleHintReturn *result) const override {
+            if (hint==SH_Widget_Animation_Duration) return animations ? 115 : 0;
+            return QProxyStyle::styleHint(hint,option,widget,result);
+        }
+    } style;
+    ScoreView view(nullptr,dir.path());
+    view.setStyle(&style);
+    view.resize(400,400);
+    view.show();
+    QVERIFY(view.open(path));
+    view.viewport()->grab();
+    const bool motion=view.allowPageMotion(); // Respect the host's accessibility setting.
+    view.changePage(1);
+    QCOMPARE(view.currentPage(),2);
+    QCOMPARE(view.turnPending,motion);
+    if (motion) QVERIFY(view.turnOffset>0);
+    view.viewport()->grab();
+    QVERIFY(!view.turnPending);
+    view.changePage(-1);
+    QCOMPARE(view.currentPage(),1);
+    if (motion) QVERIFY(view.turnOffset<0);
+    view.viewport()->grab();
+    view.changePage(1);
+    view.changePage(1);
+    QCOMPARE(view.currentPage(),3);
+    const QImage frame=view.viewport()->grab().toImage();
+    QVERIFY(frame.pixelColor(frame.rect().center()).blue()>200);
+    QTRY_COMPARE(view.turnOffset,0);
+    QCOMPARE(view.currentPage(),3);
+    view.changePage(1);
+    QVERIFY(!view.turnPending);
+    style.animations=false;
+    view.changePage(-1);
+    QCOMPARE(view.currentPage(),2);
+    QVERIFY(!view.turnPending);
+    QCOMPARE(view.turnOffset,0);
+    style.animations=true;
+    view.setPageTurnAnimationEnabled(false);
+    view.changePage(-1);
+    QCOMPARE(view.currentPage(),1);
+    QVERIFY(!view.turnPending);
+    QCOMPARE(view.turnOffset,0);
+    view.setPageTurnAnimationEnabled(true);
+    view.setZoom(1.2);
+    view.changePage(1);
+    QCOMPARE(view.currentPage(),2);
+    QVERIFY(!view.turnPending);
+    view.setZoom(1.0);
+    view.setDisplayMode(ScoreView::DisplayMode::Continuous);
+    view.goToPage(0);
+    view.changePage(1);
+    QCOMPARE(view.currentPage(),2);
+    QVERIFY(!view.turnPending);
+    QCOMPARE(view.turnOffset,0);
 }
 
 void NativeTests::pdfPages() {

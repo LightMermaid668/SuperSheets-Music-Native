@@ -26,6 +26,12 @@
 #include <QLabel>
 #include <QLineF>
 #include <QListWidget>
+#include <QLineEdit>
+#include <QScroller>
+#include <QStyledItemDelegate>
+#include <QTextLayout>
+#include <QTextDocument>
+#include <algorithm>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -59,6 +65,12 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QStyle>
+#include <QVariantAnimation>
+#ifdef Q_OS_WIN
+bool windowsReduceMotionEnabled();
+#elif defined(Q_OS_MACOS)
+bool macReduceMotionEnabled();
+#endif
 #include <QVersionNumber>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -194,9 +206,33 @@ public:
     enum class DisplayMode { Single, TwoPages, Continuous };
     enum class Tool { View, Pen, Highlighter, Eraser };
 private:
+#ifdef SUPERSHEETS_TEST
+    friend class NativeTests;
+#endif
     QPdfDocument pdf;
     QImage original;
     QMap<int, QImage> rendered;
+    QVariantAnimation pageTurn;
+    int turnOffset = 0;
+    bool turnPending = false;
+    bool pageTurnAnimationEnabled = true;
+
+    bool allowPageMotion() const {
+        if (!pageTurnAnimationEnabled || !isVisible() || mode==DisplayMode::Continuous || zoom>1.0
+            || !style()->styleHint(QStyle::SH_Widget_Animation_Duration,nullptr,this))
+            return false;
+#ifdef Q_OS_WIN
+        if (windowsReduceMotionEnabled()) return false;
+#elif defined(Q_OS_MACOS)
+        if (macReduceMotionEnabled()) return false;
+#endif
+        return true;
+    }
+    void stopPageTurn() {
+        pageTurn.stop();
+        turnPending=false;
+        turnOffset=0;
+    }
     QVector<QRectF> pageRects;
     QVector<QSizeF> pageSizes;
     QMap<int, QVector<Stroke>> pages;
@@ -274,6 +310,7 @@ private:
     void renderPage() {
         if (rebuilding) return;
         rebuilding = true;
+        stopPageTurn();
         rendered.clear();
         pageRects = QVector<QRectF>(count);
         const QSizeF available(qMax(1, viewport()->width()-32), qMax(1, viewport()->height()-32));
@@ -323,6 +360,7 @@ private:
     void beginStroke(const QPointF &pos, qreal pressure=-1) {
         int hit=pageAt(pos);
         if (!count || !penEnabled || hit<0) return;
+        if (turnOffset) { stopPageTurn(); viewport()->update(); }
         drawing=true; drawingPage=hit; activePage=hit; gestureChanged=false; redoBeforeGesture=redoHistory[hit];
         if (tool==Tool::Eraser) { eraseAt(pos); return; }
         checkpoint(hit); gestureChanged=true; dirty=true;
@@ -476,8 +514,23 @@ protected:
                 }
                 rendered.insert(i,image);
             }
+            // Keep the score opaque and move its annotations by the same amount.
+            if (turnOffset) {
+                p.save();
+                p.setClipRect(rect,Qt::IntersectClip);
+                p.fillRect(rect,Qt::white);
+                p.translate(turnOffset,0);
+            }
             p.drawImage(rect,rendered.value(i));
             paintInk(p,pages.value(i),rect);
+            if (turnOffset) p.restore();
+        }
+        // Only start timing after the PDF rasterization. Multiple input events
+        // before this paint collapse into a single turn to the latest page.
+        if (turnPending) {
+            turnPending=false;
+            pageTurn.setStartValue(turnOffset);
+            pageTurn.start();
         }
     }
     void mousePressEvent(QMouseEvent *e) override {
@@ -502,6 +555,13 @@ public:
     std::function<void()> onPageChanged;
     std::function<void()> onTopTap;
     explicit ScoreView(QWidget *parent=nullptr, const QString &root={}) : QAbstractScrollArea(parent), storageRoot(root) {
+        pageTurn.setDuration(115);
+        pageTurn.setEasingCurve(QEasingCurve::OutCubic);
+        pageTurn.setEndValue(0);
+        connect(&pageTurn,&QVariantAnimation::valueChanged,this,[this](const QVariant &value) {
+            turnOffset=value.toInt();
+            viewport()->update();
+        });
         for (const auto &spec:shortcutSpecs()) navigationKeys.insert(spec.id,spec.defaults);
         setMinimumSize(200,200);
         setFocusPolicy(Qt::StrongFocus);
@@ -524,6 +584,7 @@ public:
         if (!hash.addData(&f)) return false;
         const QString id = QString::fromLatin1(hash.result().toHex());
         if (drawing) { drawing = false; save(); }
+        stopPageTurn();
         pdf.close(); original = {}; rendered.clear(); pageRects.clear(); pageSizes.clear(); count = 0; page = 0; activePage=0; pages.clear(); undoHistory.clear(); redoHistory.clear(); storage.clear(); sourcePath.clear(); viewport()->update();
         if (QFileInfo(path).suffix().compare("pdf", Qt::CaseInsensitive)==0) {
             if (pdf.load(path) != QPdfDocument::Error::None || pdf.pageCount()==0) return false;
@@ -566,9 +627,16 @@ public:
     void goToPage(int index) {
         if (!count) return;
         drawing=false; drawingPage=-1; if (!save()) return;
+        const int previous=page;
         page=qBound(0,index,count-1); activePage=page;
         if (mode==DisplayMode::Continuous) verticalScrollBar()->setValue(qRound(pageRects.value(page).top()));
-        else renderPage();
+        else if (page!=previous) {
+            renderPage();
+            if (allowPageMotion()) {
+                turnOffset=page>previous ? 12 : -12;
+                turnPending=true;
+            }
+        }
         if (onPageChanged) onPageChanged();
     }
     void changePage(int delta) { goToPage(page+delta*(mode==DisplayMode::TwoPages ? 2 : 1)); }
@@ -587,6 +655,10 @@ public:
     }
     void setZoom(double value) { if (!save()) return; zoom=qBound(0.5,value,3.0); renderPage(); if (mode==DisplayMode::Continuous && count) verticalScrollBar()->setValue(qRound(pageRects.value(page).top())); }
     double zoomFactor() const { return zoom; }
+    void setPageTurnAnimationEnabled(bool enabled) {
+        pageTurnAnimationEnabled=enabled;
+        if (!enabled) { stopPageTurn(); viewport()->update(); }
+    }
     void setNavigationKeys(const QMap<QString,QList<QKeySequence>> &keys) { navigationKeys=keys; }
     void setTool(Tool value) { if (drawing) endStroke(); tool=value; penEnabled=value!=Tool::View; viewport()->setCursor(penEnabled ? Qt::CrossCursor : Qt::ArrowCursor); }
     void setPen(bool on) { setTool(on?Tool::Pen:Tool::View); }
@@ -784,6 +856,144 @@ static void showSettings(QWidget *parent, QSettings &settings, QAction *updates,
     dialog.exec();
 }
 
+// Paint only visible books. Opening a library must not decode every PDF/image.
+class ScoreCover final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    enum { Missing = Qt::UserRole + 1 };
+    QSize sizeHint(const QStyleOptionViewItem &o, const QModelIndex &) const override {
+        const int line = qMax(18, o.fontMetrics.height());
+        return {qMax(160, 8 * line), qMax(214, 11 * line)};
+    }
+    void paint(QPainter *p, const QStyleOptionViewItem &o, const QModelIndex &index) const override {
+        p->save();
+        const QRect cell = o.rect;
+        p->setClipRect(cell, Qt::IntersectClip);
+        p->setRenderHint(QPainter::Antialiasing);
+        const bool selected = o.state & QStyle::State_Selected;
+        const bool focused = o.state & QStyle::State_HasFocus;
+        const QFileInfo file(index.data().toString());
+        const bool missing = index.data(Missing).toBool();
+        const QString title = file.completeBaseName().isEmpty() ? file.fileName() : file.completeBaseName();
+        static const QColor inks[] = {QColor("#154B49"), QColor("#873648"), QColor("#27476A"),
+                                      QColor("#67436D"), QColor("#83512C")};
+        const QColor ink = missing ? QColor("#902525") : inks[qHash(title, 0) % 5];
+        const QRect book = cell.adjusted(10, 10, -10, -15);
+        const QColor highlight = o.palette.highlight().color();
+        p->fillRect(QRect(cell.left(), cell.bottom()-14, cell.width(), 7), QColor("#BC9365"));
+        p->fillRect(QRect(cell.left(), cell.bottom()-7, cell.width(), 4), QColor("#855939"));
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor(0,0,0,42));
+        p->drawRoundedRect(book.translated(3,1), 4, 4);
+        p->setBrush(QColor("#FFF9E9"));
+        p->setPen(QPen(ink, 1));
+        p->drawRoundedRect(book, 4, 4);
+        p->fillRect(book.adjusted(0,1,10-book.width(),-1), ink);
+        const QRect text = book.adjusted(17, 5, -7, -5);
+        const int x = text.center().x(), y = text.top()+19;
+        p->setPen(QPen(ink, 1));
+        for (int i=-2; i<=2; ++i) p->drawLine(x-25, y+i*4, x+25, y+i*4);
+        p->setBrush(ink);
+        p->drawEllipse(QPoint(x-3,y+4), 4, 3);
+        p->drawLine(x+1,y+4,x+1,y-12);
+
+        QFont bold=o.font; bold.setBold(true); p->setFont(bold);
+        const QFontMetrics fm(bold);
+        const int line=fm.height();
+        QStringList lines;
+        QString rest=title;
+        for (int i=0; i<3 && !rest.isEmpty(); ++i) {
+            if (i==2 || fm.horizontalAdvance(rest)<=text.width()) {
+                lines << fm.elidedText(rest,Qt::ElideRight,text.width());
+                break;
+            }
+            QTextLayout layout(rest,bold);
+            QTextOption wrap; wrap.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+            layout.setTextOption(wrap); layout.beginLayout();
+            auto part=layout.createLine();
+            if (!part.isValid()) { layout.endLayout(); break; }
+            part.setLineWidth(text.width()); layout.endLayout();
+            lines << rest.left(part.textLength()).trimmed();
+            rest=rest.mid(part.textLength()).trimmed();
+        }
+        int top=text.center().y()-(lines.size()*line)/2;
+        for (const auto &s:lines) {
+            p->drawText(QRect(text.left(),top,text.width(),line),Qt::AlignCenter,s);
+            top+=line;
+        }
+        const QString kind=missing ? QObject::tr("ファイルなし") : file.suffix().toUpper();
+        p->setFont(o.font);
+        p->drawText(text,Qt::AlignHCenter|Qt::AlignBottom,kind);
+        if (selected || focused || (o.state & QStyle::State_MouseOver)) {
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(highlight, selected ? 4 : 2, focused ? Qt::DashLine : Qt::SolidLine));
+            p->drawRoundedRect(book.adjusted(-4,-5,4,3),6,6);
+            if (selected) {
+                p->fillRect(QRect(book.right()-24,book.top(),23,24), ink);
+                p->setPen(QPen(Qt::white,2));
+                p->drawLine(book.right()-20,book.top()+12,book.right()-15,book.top()+17);
+                p->drawLine(book.right()-15,book.top()+17,book.right()-6,book.top()+7);
+            }
+        }
+        p->restore();
+    }
+};
+
+class ScoreShelf final : public QListWidget {
+public:
+    using QListWidget::QListWidget;
+protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        // Qt styles disagree on whether Return activates a list item (notably on macOS).
+        if ((event->key()==Qt::Key_Return || event->key()==Qt::Key_Enter) &&
+            (event->modifiers() & ~Qt::KeypadModifier)==Qt::NoModifier) {
+            event->accept();
+            auto *item=currentItem();
+            if (!event->isAutoRepeat() && item && !item->isHidden() && (item->flags() & Qt::ItemIsEnabled))
+                emit itemActivated(item);
+            return;
+        }
+        QListWidget::keyPressEvent(event);
+    }
+};
+
+static QListWidget *createScoreShelf(QWidget *parent) {
+    auto *shelf = new ScoreShelf(parent);
+    shelf->setAccessibleName(QObject::tr("楽譜ライブラリ"));
+    shelf->setViewMode(QListView::IconMode);
+    shelf->setMovement(QListView::Static);
+    shelf->setDragDropMode(QAbstractItemView::NoDragDrop);
+    shelf->setResizeMode(QListView::Adjust);
+    shelf->setWrapping(true);
+    shelf->setUniformItemSizes(true);
+    shelf->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    shelf->setMouseTracking(true);
+    shelf->setItemDelegate(new ScoreCover(shelf));
+    QScroller::grabGesture(shelf->viewport(), QScroller::TouchGesture);
+    return shelf;
+}
+
+static int filterScores(QListWidget *library, const QString &query) {
+    int visible=0;
+    for (int i=0; i<library->count(); ++i) {
+        auto *item=library->item(i);
+        bool match=item->text().contains(query,Qt::CaseInsensitive);
+        item->setHidden(!match);
+        if (match) ++visible;
+    }
+    if (library->currentItem() && library->currentItem()->isHidden()) library->setCurrentRow(-1);
+    return visible;
+}
+
+static void sortScores(QStringList &entries, const QStringList &recent) {
+    // Filenames start with a content hash, not the display name.
+    std::stable_sort(entries.begin(), entries.end(), [&recent](const QString &a, const QString &b) {
+        const auto i=recent.indexOf(a), j=recent.indexOf(b);
+        if (i!=j) return j<0 || (i>=0 && i<j);
+        return QString::localeAwareCompare(a.mid(65),b.mid(65))<0;
+    });
+}
+
 #ifndef SUPERSHEETS_TEST
 int main(int argc, char **argv) {
     QApplication app(argc,argv); app.setApplicationName("SuperSheetsNative");
@@ -831,18 +1041,29 @@ int main(int argc, char **argv) {
     headerLayout->addWidget(navigation); headerLayout->addStretch(); mainLayout->addWidget(header);
     auto *stack=new QStackedWidget(central); mainLayout->addWidget(stack,1);
     auto *home=new QWidget(stack); auto *homeOuter=new QVBoxLayout(home); homeOuter->setContentsMargins(24,20,24,20);
-    auto *homeContent=new QWidget(home); homeContent->setMaximumWidth(900); auto *homeLayout=new QVBoxLayout(homeContent); homeLayout->setSpacing(14);
-    auto *welcome=new QLabel(QObject::tr("あなたの楽譜"),homeContent); QFont heading=welcome->font(); heading.setPointSizeF(heading.pointSizeF()+8); heading.setBold(true); welcome->setFont(heading); homeLayout->addWidget(welcome);
-    auto *hint=new QLabel(QObject::tr("PDFや画像を取り込んで、楽譜を開きましょう。"),homeContent); hint->setWordWrap(true); homeLayout->addWidget(hint);
+    auto *homeContent=new QWidget(home); auto *homeLayout=new QVBoxLayout(homeContent); homeLayout->setSpacing(14);
+    auto *welcome=new QLabel(QObject::tr("楽譜の本棚"),homeContent); QFont heading=welcome->font(); heading.setPointSizeF(heading.pointSizeF()+8); heading.setBold(true); welcome->setFont(heading); homeLayout->addWidget(welcome);
+    auto *hint=new QLabel(QObject::tr("表紙を選んで「選択した楽譜を開く」を押すか、ダブルクリックで開けます。"),homeContent); hint->setWordWrap(true); homeLayout->addWidget(hint);
     auto *homeButtons=new QHBoxLayout; auto *importButton=new QPushButton(QObject::tr("楽譜をインポート…"),homeContent); importButton->setMinimumHeight(48); importButton->setIcon(window.style()->standardIcon(QStyle::SP_DialogOpenButton)); homeButtons->addWidget(importButton);
     auto *openButton=new QPushButton(QObject::tr("選択した楽譜を開く"),homeContent); openButton->setMinimumHeight(48); homeButtons->addWidget(openButton); homeButtons->addStretch(); homeLayout->addLayout(homeButtons);
-    auto *libraryLabel=new QLabel(QObject::tr("ライブラリ"),homeContent); QFont subheading=libraryLabel->font(); subheading.setPointSizeF(subheading.pointSizeF()+2); subheading.setBold(true); libraryLabel->setFont(subheading); homeLayout->addWidget(libraryLabel);
+    auto *shelfControls=new QHBoxLayout;
+    auto *search=new QLineEdit(homeContent);
+    search->setAccessibleName(QObject::tr("楽譜を検索"));
+    search->setPlaceholderText(QObject::tr("楽譜名で検索"));
+    search->setClearButtonEnabled(true); search->setMinimumHeight(44);
+    auto *sortChoice=new QComboBox(homeContent);
+    sortChoice->setAccessibleName(QObject::tr("本棚の並び順"));
+    sortChoice->addItems({QObject::tr("最近開いた順"),QObject::tr("名前順")});
+    sortChoice->setMinimumHeight(44);
+    shelfControls->addWidget(search,1); shelfControls->addWidget(sortChoice);
+    homeLayout->addLayout(shelfControls);
     auto *listControls=new QHBoxLayout; auto *listChoice=new QComboBox(homeContent); listChoice->setMinimumHeight(44); listChoice->setAccessibleName(QObject::tr("表示するセットリスト")); listChoice->addItem(QObject::tr("すべての楽譜")); listControls->addWidget(listChoice,1);
     auto *newList=new QPushButton(QObject::tr("リスト作成"),homeContent); newList->setMinimumHeight(44); listControls->addWidget(newList);
     auto *addToList=new QPushButton(QObject::tr("リストに追加"),homeContent); addToList->setMinimumHeight(44); listControls->addWidget(addToList);
     auto *manageList=new QPushButton(QObject::tr("リスト管理"),homeContent); manageList->setMinimumHeight(44);
     auto *manageMenu=new QMenu(manageList); auto *renameList=manageMenu->addAction(QObject::tr("名前を変更…")); auto *deleteList=manageMenu->addAction(QObject::tr("リストを削除…")); manageList->setMenu(manageMenu); listControls->addWidget(manageList); homeLayout->addLayout(listControls);
-    auto *library=new QListWidget(homeContent); library->setAccessibleName(QObject::tr("楽譜ライブラリ")); library->setStyleSheet("QListWidget::item { padding: 12px; }"); homeLayout->addWidget(library,1);
+    auto *library=createScoreShelf(homeContent);
+    homeLayout->addWidget(library,1);
     auto *orderControls=new QHBoxLayout;
     auto *moveUp=new QPushButton(QObject::tr("上へ"),homeContent); auto *moveDown=new QPushButton(QObject::tr("下へ"),homeContent); auto *removeFromList=new QPushButton(QObject::tr("リストから外す"),homeContent);
     for (auto *button:{moveUp,moveDown,removeFromList}) { button->setMinimumHeight(44); orderControls->addWidget(button); }
@@ -912,6 +1133,16 @@ int main(int argc, char **argv) {
     auto *shortcuts=helpMenu->addAction(QObject::tr("キーボードショートカットの設定…"));
     helpMenu->addAction(updates);
     QSettings settings(QSettings::IniFormat,QSettings::UserScope,QStringLiteral("SuperSheets"),QStringLiteral("SuperSheetsNative"));
+    auto *pageMotionAction=viewMenu->addAction(QObject::tr("ページめくりのアニメーション"));
+    pageMotionAction->setCheckable(true);
+    pageMotionAction->setChecked(settings.value("view/pageTurnAnimation",true).toBool());
+    view->setPageTurnAnimationEnabled(pageMotionAction->isChecked());
+    QObject::connect(pageMotionAction,&QAction::toggled,&window,[&settings,view,&window](bool enabled) {
+        view->setPageTurnAnimationEnabled(enabled);
+        settings.setValue("view/pageTurnAnimation",enabled);
+        settings.sync();
+        if (settings.status()!=QSettings::NoError) QMessageBox::warning(&window,QObject::tr("保存エラー"),QObject::tr("アニメーションの設定を保存できませんでした。"));
+    });
     auto *pressureAction=new QAction(QObject::tr("筆圧"),&window); pressureAction->setCheckable(true);
     pressureAction->setToolTip(QObject::tr("対応するペンの筆圧で線の太さを変えます"));
     pressureAction->setChecked(settings.value("ink/pressureEnabled",true).toBool()); view->setPressureEnabled(pressureAction->isChecked());
@@ -945,32 +1176,71 @@ int main(int argc, char **argv) {
     Setlists setlists(libraryRoot+"/setlists.json"); QString setlistError; const bool setlistsReady=setlists.load(&setlistError);
     if (!setlistsReady) QTimer::singleShot(0,&window,[&window,setlistError] { QMessageBox::warning(&window,QObject::tr("セットリスト"),setlistError); });
     newList->setEnabled(setlistsReady);
+    QStringList recent=settings.value("library/recent").toStringList().mid(0,20);
     auto refreshListButtons=[=,&setlists] {
-        const int row=library->currentRow(); const bool selected=row>=0; const bool inList=listChoice->currentIndex()>0;
+        const int row=library->currentRow(); const bool selected=row>=0 && !library->currentItem()->isHidden(); const bool inList=listChoice->currentIndex()>0;
         openButton->setEnabled(selected && QFileInfo::exists(library->currentItem()->data(Qt::UserRole).toString()));
         addToList->setEnabled(setlistsReady && selected && !setlists.names().isEmpty());
         manageList->setEnabled(setlistsReady && inList);
         removeFromList->setEnabled(setlistsReady && inList && selected);
-        moveUp->setEnabled(setlistsReady && inList && row>0);
-        moveDown->setEnabled(setlistsReady && inList && selected && row+1<library->count());
+        moveUp->setEnabled(setlistsReady && inList && selected && row>0 && search->text().trimmed().isEmpty());
+        moveDown->setEnabled(setlistsReady && inList && selected && row+1<library->count() && search->text().trimmed().isEmpty());
     };
-    auto populateLibrary=[=,&setlists] {
+    auto filterShelf=[=] {
+        const QString query=search->text().trimmed();
+        const int visible=filterScores(library,query);
+        const bool inList=listChoice->currentIndex()>0;
+        emptyHint->setText(library->count() ? QObject::tr("一致する楽譜はありません。検索語を変更してください。")
+                          : inList ? QObject::tr("このリストは空です。すべての楽譜から曲を追加できます。")
+                                   : QObject::tr("楽譜をインポートするとここに表示されます。"));
+        emptyHint->setVisible(!visible);
+        refreshListButtons();
+    };
+    auto populateLibrary=[=,&setlists,&recent] {
         library->clear(); QDir dir(libraryRoot+"/library");
         const bool inList=listChoice->currentIndex()>0;
-        const QStringList entries=inList?setlists.entries(listChoice->currentData().toString()):dir.entryList(QDir::Files,QDir::Name);
+        sortChoice->setVisible(!inList);
+        for (auto *control:{moveUp,moveDown,removeFromList}) control->setVisible(inList);
+        QStringList entries=inList?setlists.entries(listChoice->currentData().toString()):dir.entryList(QDir::Files,QDir::Name);
+        if (!inList) sortScores(entries,sortChoice->currentIndex()==0 ? recent : QStringList{});
         for (const auto &name:entries) {
             if (name.size()<66 || name[64]!='-') continue;
             const QString path=dir.filePath(name); const bool missing=!QFileInfo::exists(path);
-            auto *item=new QListWidgetItem(name.mid(65)+(missing?QObject::tr("（ファイルなし）"):QString()),library); item->setData(Qt::UserRole,path);
+            auto *item=new QListWidgetItem(name.mid(65),library);
+            item->setData(Qt::UserRole,path);
+            item->setData(ScoreCover::Missing,missing);
+            const QString label=item->text()+(missing?QObject::tr("（ファイルなし）"):QString());
+            item->setData(Qt::AccessibleTextRole,label);
+            item->setToolTip(Qt::convertFromPlainText(label));
         }
-        emptyHint->setText(inList?QObject::tr("このリストは空です。すべての楽譜から曲を追加できます。"):QObject::tr("楽譜をインポートするとここに表示されます。"));
-        emptyHint->setVisible(library->count()==0); refreshListButtons();
+        filterShelf();
     };
-    auto openSelected=[=,&window] {
-        if (!library->currentItem()) return;
+    auto refreshShelfOrder=[=] {
+        if (listChoice->currentIndex()!=0) return;
+        const QVariant path=library->currentItem() ? library->currentItem()->data(Qt::UserRole) : QVariant();
+        populateLibrary();
+        for (int i=0; i<library->count(); ++i) {
+            if (library->item(i)->data(Qt::UserRole)==path && !library->item(i)->isHidden()) {
+                library->setCurrentRow(i); library->scrollToItem(library->item(i)); break;
+            }
+        }
+    };
+    QObject::connect(search,&QLineEdit::textChanged,&window,filterShelf);
+    QObject::connect(sortChoice,&QComboBox::currentIndexChanged,&window,refreshShelfOrder);
+    QObject::connect(navigation,&QTabBar::currentChanged,&window,[=](int i) {
+        if (i==0 && sortChoice->currentIndex()==0) refreshShelfOrder();
+    });
+    auto openSelected=[=,&window,&settings,&recent] {
+        if (!library->currentItem() || library->currentItem()->isHidden() || !openButton->isEnabled()) return;
         const QString path=library->currentItem()->data(Qt::UserRole).toString();
         if (!view->open(path)) QMessageBox::warning(&window,QObject::tr("エラー"),QObject::tr("楽譜を開けませんでした"));
-        else { window.setWindowTitle(library->currentItem()->text()+" — SuperSheets Music Native"); navigation->setCurrentIndex(1); view->setFocus(); }
+        else {
+            const auto entry=QFileInfo(path).fileName();
+            recent.removeAll(entry); recent.prepend(entry); recent=recent.mid(0,20);
+            settings.setValue("library/recent",recent);
+            window.setWindowTitle(library->currentItem()->text()+" — SuperSheets Music Native");
+            navigation->setCurrentIndex(1); view->setFocus();
+        }
         refresh();
     };
     for (const auto &name:setlists.names()) listChoice->addItem(name,name);
@@ -988,7 +1258,7 @@ int main(int argc, char **argv) {
         else window.statusBar()->showMessage(QObject::tr("PDFを書き出しました"),5000);
     });
     QObject::connect(library,&QListWidget::currentItemChanged,&window,[=](QListWidgetItem *) { refreshListButtons(); });
-    QObject::connect(listChoice,qOverload<int>(&QComboBox::currentIndexChanged),&window,[=](int) { populateLibrary(); });
+    QObject::connect(listChoice,qOverload<int>(&QComboBox::currentIndexChanged),&window,[=](int) { search->clear(); populateLibrary(); });
     QObject::connect(newList,&QPushButton::clicked,&window,[=,&window,&setlists] {
         bool ok=false; const QString name=QInputDialog::getText(&window,QObject::tr("セットリストを作成"),QObject::tr("リスト名"),QLineEdit::Normal,{},&ok).trimmed();
         if (!ok) return; QString error;
@@ -1018,7 +1288,7 @@ int main(int argc, char **argv) {
     QObject::connect(removeFromList,&QPushButton::clicked,&window,[=,&window,&setlists] {
         const int row=library->currentRow(); QString error;
         if (!setlists.remove(listChoice->currentData().toString(),row,&error)) { QMessageBox::warning(&window,QObject::tr("セットリスト"),error); return; }
-        populateLibrary(); if (library->count()) library->setCurrentRow(qMin(row,library->count()-1));
+        populateLibrary(); if (library->count() && search->text().trimmed().isEmpty()) library->setCurrentRow(qMin(row,library->count()-1));
     });
     auto moveItem=[=,&window,&setlists](int delta) {
         const int row=library->currentRow(), next=row+delta; QString error;
@@ -1027,14 +1297,14 @@ int main(int argc, char **argv) {
     };
     QObject::connect(moveUp,&QPushButton::clicked,&window,[=] { moveItem(-1); });
     QObject::connect(moveDown,&QPushButton::clicked,&window,[=] { moveItem(1); });
-    QObject::connect(library,&QListWidget::itemDoubleClicked,&window,[=](QListWidgetItem *) { openSelected(); });
+    QObject::connect(library,&QListWidget::itemActivated,&window,[=](QListWidgetItem *) { openSelected(); });
     QObject::connect(openButton,&QPushButton::clicked,&window,openSelected);
     QObject::connect(importButton,&QPushButton::clicked,&window,[=,&window] {
         const QString source=QFileDialog::getOpenFileName(&window,QObject::tr("楽譜をインポート"),{},"Scores (*.pdf *.png *.jpg *.jpeg *.gif)");
         if (source.isEmpty()) return;
         QString error; const QString path=importScore(source,libraryRoot,&error);
         if (path.isEmpty()) { QMessageBox::warning(&window,QObject::tr("インポートできません"),error); return; }
-        listChoice->setCurrentIndex(0); populateLibrary(); for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) library->setCurrentRow(i);
+        search->clear(); listChoice->setCurrentIndex(0); populateLibrary(); for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) library->setCurrentRow(i);
         openSelected();
     });
 #ifdef SUPERSHEETS_ENABLE_PEER_SYNC
@@ -1048,7 +1318,7 @@ int main(int argc, char **argv) {
         QString error; const QString path=importScore(source,libraryRoot,&error,name);
         if (path.isEmpty()) { QMessageBox::warning(&window,QObject::tr("楽譜を受信できません"),error); return; }
         QScopedValueRollback<bool> guard(syncState->remotePageChange,true);
-        listChoice->setCurrentIndex(0); populateLibrary();
+        search->clear(); listChoice->setCurrentIndex(0); populateLibrary();
         for (int i=0;i<library->count();++i) if (library->item(i)->data(Qt::UserRole).toString()==path) { library->setCurrentRow(i); break; }
         openSelected(); if (view->filePath()==QFileInfo(path).canonicalFilePath()) syncState->sharedFile=view->filePath();
     });
