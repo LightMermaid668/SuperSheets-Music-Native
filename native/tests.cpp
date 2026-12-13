@@ -138,6 +138,13 @@ void NativeTests::scoreShelf() {
     QSignalSpy activated(shelf,&QListWidget::itemActivated);
     QTest::keyClick(shelf,Qt::Key_Return);
     QCOMPARE(activated.count(),1);
+    QTest::keyClick(shelf,Qt::Key_Enter,Qt::KeypadModifier);
+    QCOMPARE(activated.count(),2);
+    QTest::keyClick(shelf,Qt::Key_Return);
+    QCOMPARE(activated.count(),3);
+    shelf->setCurrentRow(-1);
+    QTest::keyClick(shelf,Qt::Key_Return);
+    QCOMPARE(activated.count(),3);
     QVERIFY(!shelf->grab().isNull());
 }
 

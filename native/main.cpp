@@ -67,7 +67,7 @@
 #include <QStyle>
 #include <QVariantAnimation>
 #ifdef Q_OS_WIN
-#include <qt_windows.h>
+bool windowsReduceMotionEnabled();
 #elif defined(Q_OS_MACOS)
 bool macReduceMotionEnabled();
 #endif
@@ -222,9 +222,7 @@ private:
             || !style()->styleHint(QStyle::SH_Widget_Animation_Duration,nullptr,this))
             return false;
 #ifdef Q_OS_WIN
-        BOOL enabled = TRUE;
-        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && !enabled)
-            return false;
+        if (windowsReduceMotionEnabled()) return false;
 #elif defined(Q_OS_MACOS)
         if (macReduceMotionEnabled()) return false;
 #endif
@@ -941,8 +939,26 @@ public:
     }
 };
 
+class ScoreShelf final : public QListWidget {
+public:
+    using QListWidget::QListWidget;
+protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        // Qt styles disagree on whether Return activates a list item (notably on macOS).
+        if ((event->key()==Qt::Key_Return || event->key()==Qt::Key_Enter) &&
+            (event->modifiers() & ~Qt::KeypadModifier)==Qt::NoModifier) {
+            event->accept();
+            auto *item=currentItem();
+            if (!event->isAutoRepeat() && item && !item->isHidden() && (item->flags() & Qt::ItemIsEnabled))
+                emit itemActivated(item);
+            return;
+        }
+        QListWidget::keyPressEvent(event);
+    }
+};
+
 static QListWidget *createScoreShelf(QWidget *parent) {
-    auto *shelf = new QListWidget(parent);
+    auto *shelf = new ScoreShelf(parent);
     shelf->setAccessibleName(QObject::tr("楽譜ライブラリ"));
     shelf->setViewMode(QListView::IconMode);
     shelf->setMovement(QListView::Static);
